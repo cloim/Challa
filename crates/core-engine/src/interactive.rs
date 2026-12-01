@@ -78,6 +78,7 @@ pub fn insert(
     target: (usize, usize),
     privacy: &dyn crate::PrivacyChecker,
     cancelled: &AtomicBool,
+    vault: Option<(&challa_bitwarden::BitwardenClient, u64)>,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(220);
     privacy.invalidate();
@@ -92,22 +93,14 @@ pub fn insert(
     {
         anyhow::bail!("입력창 보호 상태를 확인해 주세요");
     }
-    let mut session = crate::injector::InjectionSession::new()?;
-    let result = session.substitute(
+    crate::injector::substitute(
         text,
         expected.chars().count(),
         expected,
         &[],
         target,
-        0,
         cancelled,
         privacy.is_password_field_active(),
-    );
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    while !session.clipboard_wait().is_zero() && Instant::now() < deadline {
-        crate::injector::pump_clipboard_messages();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    session.restore_clipboard();
-    result
+        vault,
+    )
 }

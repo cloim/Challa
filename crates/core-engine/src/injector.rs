@@ -1,4 +1,4 @@
-//! Ordered Win32 input packets. Clipboard work runs only on the substitution worker.
+//! Ordered Win32 input packets and direct text replacement.
 use anyhow::{bail, Result};
 
 #[derive(Debug, Default, Clone)]
@@ -10,22 +10,16 @@ impl TextInjector {
     pub fn perform_substitution(&self, text: &str, backspace_count: usize) -> Result<()> {
         #[cfg(target_os = "windows")]
         {
-            let mut session = windows_impl::InjectionSession::new()?;
-            session.substitute(
+            windows_impl::substitute(
                 text,
                 backspace_count,
                 "",
                 &[],
                 crate::privacy_guard::input_target(),
-                0,
                 &std::sync::atomic::AtomicBool::new(false),
                 false,
+                None,
             )?;
-            let wait = session.clipboard_wait();
-            if wait <= std::time::Duration::from_secs(1) {
-                std::thread::sleep(wait);
-            }
-            session.restore_clipboard();
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -44,19 +38,14 @@ mod windows_impl {
     use super::*;
     use std::mem::size_of;
     use std::time::{Duration, Instant};
-    use windows::core::w;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
-    use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::Input::Ime::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use zeroize::Zeroizing;
 
     pub(crate) const INPUT_TAG: usize = 0x43484C41;
-    pub(crate) const END_TAG: usize = 0x43484C42;
     pub(crate) const REPLAY_TAG: usize = 0x43484C43;
-    pub(crate) const REPLAY_DONE_TAG: usize = 0x43484C44;
     pub(crate) const MODIFIERS: [VIRTUAL_KEY; 8] = [
         VK_LCONTROL,
         VK_RCONTROL,
@@ -67,18 +56,6 @@ mod windows_impl {
         VK_LWIN,
         VK_RWIN,
     ];
-
-    pub(crate) fn pump_clipboard_messages() {
-        // Clipboard ownership sends synchronous WM_DESTROYCLIPBOARD/WM_RENDER*
-        // messages. An owner thread must pump even while waiting for more work.
-        unsafe {
-            let mut message = MSG::default();
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-    }
 
     pub(crate) fn key_input(
         vk: VIRTUAL_KEY,
@@ -128,34 +105,27 @@ mod windows_impl {
         Ok(())
     }
     fn unicode_packet(packet: &mut Vec<INPUT>, text: &str) {
-        let normalized = Zeroizing::new(text.replace("\r\n", "\n").replace('\r', "\n"));
+        let normalized = Zeroizing::new(text.replace("\r\n", "\r").replace('\n', "\r"));
         for unit in normalized.encode_utf16() {
-            match unit {
-                10 => key_pair(packet, VK_RETURN),
-                9 => key_pair(packet, VK_TAB),
-                _ => {
-                    packet.push(key_input(
-                        VIRTUAL_KEY(0),
-                        unit,
-                        KEYEVENTF_UNICODE,
-                        INPUT_TAG,
-                    ));
-                    packet.push(key_input(
-                        VIRTUAL_KEY(0),
-                        unit,
-                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        INPUT_TAG,
-                    ));
-                }
-            }
+            // Keep line breaks and tabs as text, without sending navigation or submit keys.
+            packet.push(key_input(
+                VIRTUAL_KEY(0),
+                unit,
+                KEYEVENTF_UNICODE,
+                INPUT_TAG,
+            ));
+            packet.push(key_input(
+                VIRTUAL_KEY(0),
+                unit,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                INPUT_TAG,
+            ));
         }
     }
     pub(crate) fn replacement_packet(
         text: &str,
         erase: usize,
         modifiers: &[VIRTUAL_KEY],
-        paste: bool,
-        barrier: bool,
     ) -> Vec<INPUT> {
         let mut packet = Vec::with_capacity(erase * 2 + text.len() * 2 + 24);
         // Side-specific modifiers only. Generic VK_SHIFT/VK_CONTROL aliases duplicate state.
@@ -165,95 +135,13 @@ mod windows_impl {
         for _ in 0..erase {
             key_pair(&mut packet, VK_BACK);
         }
-        if paste {
-            packet.push(key_input(VK_LCONTROL, 0, KEYBD_EVENT_FLAGS(0), INPUT_TAG));
-            key_pair(&mut packet, VIRTUAL_KEY(0x56));
-            packet.push(key_input(VK_LCONTROL, 0, KEYEVENTF_KEYUP, INPUT_TAG));
-        } else {
-            unicode_packet(&mut packet, text);
-        }
+        unicode_packet(&mut packet, text);
         for &vk in modifiers {
             packet.push(key_input(vk, 0, KEYBD_EVENT_FLAGS(0), INPUT_TAG));
-        }
-        // Consumed by our hook. Completion is observed after all preceding input events.
-        if barrier {
-            packet.push(key_input(VK_F24, 0, KEYEVENTF_KEYUP, END_TAG));
         }
         packet
     }
 
-    struct ClipboardOpen;
-    impl ClipboardOpen {
-        fn open(owner: HWND) -> Result<Self> {
-            let deadline = Instant::now() + Duration::from_millis(60);
-            loop {
-                pump_clipboard_messages();
-                if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
-                    return Ok(Self);
-                }
-                if Instant::now() >= deadline {
-                    bail!("Clipboard is busy");
-                }
-                std::thread::sleep(Duration::from_millis(3));
-            }
-        }
-    }
-    impl Drop for ClipboardOpen {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseClipboard();
-            }
-        }
-    }
-
-    // Only independently copyable global-memory formats are admitted. If a bitmap,
-    // metafile or delayed renderer cannot be preserved, use Unicode without touching it.
-    struct ClipboardSnapshot {
-        formats: Vec<(u32, Zeroizing<Vec<u8>>)>,
-        sequence: u32,
-        deadline: Instant,
-        text: Zeroizing<Vec<u16>>,
-    }
-    unsafe fn snapshot() -> Result<Vec<(u32, Zeroizing<Vec<u8>>)>> {
-        let mut formats = Vec::new();
-        let mut format = EnumClipboardFormats(0);
-        let mut total = 0;
-        while format != 0 {
-            if [2, 3, 9, 14, 0x80, 0x81, 0x82, 0x83].contains(&format) {
-                bail!("Non-memory clipboard format");
-            }
-            let handle = GetClipboardData(format)?;
-            let size = GlobalSize(HGLOBAL(handle.0));
-            total += size;
-            if size == 0 || total > 16 * 1024 * 1024 || formats.len() >= 128 {
-                bail!("Clipboard snapshot exceeds safe bounds");
-            }
-            let ptr = GlobalLock(HGLOBAL(handle.0));
-            if ptr.is_null() {
-                bail!("Clipboard data cannot be locked");
-            }
-            let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
-            let _ = GlobalUnlock(HGLOBAL(handle.0));
-            formats.push((format, bytes));
-            format = EnumClipboardFormats(format);
-        }
-        Ok(formats)
-    }
-    unsafe fn put(format: u32, bytes: &[u8]) -> Result<()> {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
-        let ptr = GlobalLock(memory);
-        if ptr.is_null() {
-            let _ = GlobalFree(Some(memory));
-            bail!("Clipboard allocation cannot be locked");
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
-        let _ = GlobalUnlock(memory);
-        if let Err(error) = SetClipboardData(format, Some(HANDLE(memory.0))) {
-            let _ = GlobalFree(Some(memory));
-            return Err(error.into());
-        }
-        Ok(())
-    }
     fn crlf(text: &str) -> Zeroizing<String> {
         let mut normalized = Zeroizing::new(String::with_capacity(text.len() * 2));
         let mut chars = text.chars().peekable();
@@ -296,13 +184,12 @@ mod windows_impl {
         text: &str,
         erase: usize,
         keyword: &str,
-        target: (usize, usize),
-        cancelled: &std::sync::atomic::AtomicBool,
+        destination: &Destination<'_>,
     ) -> Result<bool> {
         if keyword.is_empty() {
             return Ok(false);
         }
-        let focus = HWND(target.1 as *mut _);
+        let focus = HWND(destination.target.1 as *mut _);
         let mut class = [0u16; 128];
         let count = unsafe { GetClassNameW(focus, &mut class) };
         let class = String::from_utf16_lossy(&class[..count.max(0) as usize]).to_ascii_lowercase();
@@ -321,11 +208,7 @@ mod windows_impl {
         let expected: Vec<u16> = keyword.encode_utf16().take(erase).collect();
         let deadline = Instant::now() + Duration::from_millis(90);
         loop {
-            if cancelled.load(std::sync::atomic::Ordering::Acquire)
-                || crate::privacy_guard::input_target() != target
-            {
-                bail!("Input focus changed before native replacement");
-            }
+            destination.check()?;
             let (mut start, mut end) = (0u32, 0u32);
             message(
                 focus,
@@ -352,20 +235,17 @@ mod windows_impl {
             let read = message(focus, EM_GETLINE, line, prefix.as_mut_ptr() as isize)?;
             let prefix = &prefix[..read.min(column)];
             if prefix.ends_with(&expected) {
-                if cancelled.load(std::sync::atomic::Ordering::Acquire)
-                    || crate::privacy_guard::input_target() != target
-                {
-                    bail!("Input focus changed before native replacement");
-                }
-                message(
-                    focus,
-                    EM_SETSEL,
-                    start as usize - expected.len(),
-                    end as isize,
-                )?;
                 let replacement: Zeroizing<Vec<u16>> =
                     Zeroizing::new(crlf(text).encode_utf16().chain(Some(0)).collect());
-                message(focus, EM_REPLACESEL, 1, replacement.as_ptr() as isize)?;
+                destination.submit(|| {
+                    message(
+                        focus,
+                        EM_SETSEL,
+                        start as usize - expected.len(),
+                        end as isize,
+                    )?;
+                    message(focus, EM_REPLACESEL, 1, replacement.as_ptr() as isize)
+                })?;
                 return Ok(true);
             }
             if Instant::now() >= deadline {
@@ -495,236 +375,83 @@ mod windows_impl {
         }
     }
 
-    pub(crate) struct InjectionSession {
-        pub(crate) owner: HWND,
-        clipboard: Option<ClipboardSnapshot>,
+    pub(crate) type VaultInput<'a> = (&'a challa_bitwarden::BitwardenClient, u64);
+
+    struct Destination<'a> {
+        target: (usize, usize),
+        cancelled: &'a std::sync::atomic::AtomicBool,
+        vault: Option<VaultInput<'a>>,
     }
-    impl InjectionSession {
-        pub(crate) fn new() -> Result<Self> {
-            let owner = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!("Challa clipboard"),
-                    WINDOW_STYLE(0),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(HWND_MESSAGE),
-                    None,
-                    None,
-                    None,
-                )?
-            };
-            Ok(Self {
-                owner,
-                clipboard: None,
-            })
-        }
-        pub(crate) fn clipboard_wait(&self) -> Duration {
-            self.clipboard
-                .as_ref()
-                .map(|c| c.deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(60))
-        }
-        fn prepare_clipboard(&mut self, text: &str) -> Result<()> {
-            self.restore_clipboard();
-            // If restoration is temporarily blocked, keep the existing backup and use Unicode.
-            if self.clipboard.is_some() {
-                bail!("Prior clipboard restoration pending");
-            }
-            let open = ClipboardOpen::open(self.owner)?;
-            unsafe {
-                let formats = snapshot()?;
-                EmptyClipboard()?;
-                let wide: Zeroizing<Vec<u16>> =
-                    Zeroizing::new(crlf(text).encode_utf16().chain(Some(0)).collect());
-                let result = (|| -> Result<()> {
-                    for name in [
-                        w!("CanIncludeInClipboardHistory"),
-                        w!("CanUploadToCloudClipboard"),
-                        w!("ExcludeClipboardContentFromMonitorProcessing"),
-                    ] {
-                        let format = RegisterClipboardFormatW(name);
-                        if format == 0 {
-                            bail!("Clipboard privacy format unavailable");
-                        }
-                        put(format, &0u32.to_ne_bytes())?;
-                    }
-                    let bytes =
-                        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                    put(13, bytes)
-                })();
-                if result.is_err() {
-                    let _ = EmptyClipboard();
-                    for (format, bytes) in &formats {
-                        put(*format, bytes)?;
-                    }
-                    return result;
-                }
-                let sequence = GetClipboardSequenceNumber();
-                drop(open);
-                self.clipboard = Some(ClipboardSnapshot {
-                    formats,
-                    sequence,
-                    deadline: Instant::now() + Duration::from_secs(1),
-                    text: wide,
-                });
+
+    impl Destination<'_> {
+        fn check(&self) -> Result<()> {
+            if self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+                || self.target == (0, 0)
+                || self.target != crate::privacy_guard::input_target()
+            {
+                bail!("Input focus changed before substitution");
             }
             Ok(())
         }
-        pub(crate) fn restore_clipboard(&mut self) {
-            let Some(snapshot) = self.clipboard.as_mut() else {
-                return;
+
+        fn submit<T>(&self, submit: impl FnOnce() -> Result<T>) -> Result<T> {
+            let check_and_submit = || {
+                self.check()?;
+                submit()
             };
-            // Closing a clipboard and Windows' synthesized text formats may advance
-            // the sequence. Ownership + exact payload distinguishes those changes
-            // from a user's newer copy operation.
-            if unsafe { GetClipboardOwner() }.ok() != Some(self.owner) {
-                self.clipboard = None;
-                return;
-            }
-            let Ok(_open) = ClipboardOpen::open(self.owner) else {
-                snapshot.deadline = Instant::now() + Duration::from_millis(100);
-                return;
-            };
-            if unsafe { GetClipboardOwner() }.ok() != Some(self.owner) {
-                self.clipboard = None;
-                return;
-            }
-            if unsafe { GetClipboardSequenceNumber() } != snapshot.sequence {
-                let still_ours = unsafe {
-                    GetClipboardData(13).ok().is_some_and(|handle| {
-                        let memory = HGLOBAL(handle.0);
-                        let size = GlobalSize(memory);
-                        if size < snapshot.text.len() * 2 || size > 1024 * 1024 {
-                            return false;
-                        }
-                        let ptr = GlobalLock(memory);
-                        if ptr.is_null() {
-                            return false;
-                        }
-                        let matches =
-                            std::slice::from_raw_parts(ptr as *const u16, snapshot.text.len())
-                                == snapshot.text.as_slice();
-                        let _ = GlobalUnlock(memory);
-                        matches
-                    })
-                };
-                if !still_ours {
-                    self.clipboard = None;
-                    return;
-                }
-            }
-            unsafe {
-                if EmptyClipboard().is_err() {
-                    return;
-                }
-                for (format, bytes) in &snapshot.formats {
-                    if let Err(error) = put(*format, bytes) {
-                        tracing::error!("Clipboard restoration failed: {error}");
+            match self.vault {
+                Some((vault, epoch)) => vault.with_current_input(epoch, || {
+                    if challa_bitwarden::windows_session_locked() {
+                        bail!("Vault is locked");
                     }
-                }
+                    check_and_submit()
+                })?,
+                None => check_and_submit(),
             }
-            self.clipboard = None;
         }
-        pub(crate) fn substitute(
-            &mut self,
-            text: &str,
-            erase: usize,
-            keyword: &str,
-            modifiers: &[VIRTUAL_KEY],
-            target: (usize, usize),
-            id: usize,
-            cancelled: &std::sync::atomic::AtomicBool,
-            password: bool,
-        ) -> Result<()> {
-            if erase > 256 || text.encode_utf16().count() > 16_384 {
-                bail!("Substitution exceeds input limit");
-            }
-            // Earlier physical keys must arrive before completing an IME composition.
-            std::thread::sleep(Duration::from_millis(12));
-            if cancelled.load(std::sync::atomic::Ordering::Acquire)
-                || target == (0, 0)
-                || target != crate::privacy_guard::input_target()
-            {
-                bail!("Input focus changed before substitution");
-            }
-            let mut ime = korean_input(keyword, target)?;
-            let rendered = ime.as_ref().and_then(|g| g.rendered.as_ref());
-            let (keyword, erase) =
-                rendered.map_or((keyword, erase), |s| (s.as_str(), s.chars().count()));
-            if !password
-                && !keyword.contains(['\r', '\n'])
-                && replace_native(text, erase, keyword, target, cancelled)?
-            {
-                restore_ime(&mut ime);
-                if id != 0 {
-                    send_packet(&[key_input(VK_F24, id as u16, KEYEVENTF_KEYUP, END_TAG)])?;
-                }
-                return Ok(());
-            }
-            // One paste operation avoids asynchronous WM_CHAR interleaving in
-            // controls without the native edit contract, as in Beeftext.
-            // Password destinations receive Unicode input without clipboard exposure.
-            let paste = !password && self.prepare_clipboard(text).is_ok();
-            if !paste && !password && text.encode_utf16().count() > 96 {
-                bail!("Clipboard could not be preserved; expansion was cancelled before erasing the keyword");
-            }
-            // The LL callback precedes delivery to the target. Let its earlier
-            // WM_KEYDOWN/WM_CHAR messages settle while the input gate holds the tail.
-            // This delay is per expansion, never per normal keystroke or on the hook.
-            if cancelled.load(std::sync::atomic::Ordering::Acquire)
-                || target == (0, 0)
-                || target != crate::privacy_guard::input_target()
-            {
-                self.restore_clipboard();
-                bail!("Input focus changed before substitution");
-            }
-            let mut packet = replacement_packet(text, erase, modifiers, paste, false);
-            if !paste && !password {
-                // A short Unicode fallback is paced on this worker, never on
-                // the hook. The input gate stays closed until it finishes.
-                for index in 0..packet.len() {
-                    if cancelled.load(std::sync::atomic::Ordering::Acquire)
-                        || target != crate::privacy_guard::input_target()
-                    {
-                        packet.fill(INPUT::default());
-                        bail!("Input focus changed during substitution");
-                    }
-                    if let Err(error) = send_packet(&[packet[index]]) {
-                        packet.fill(INPUT::default());
-                        return Err(error);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                packet.fill(INPUT::default());
-                packet.clear();
-            }
-            let result = send_packet(&packet);
+    }
+
+    pub(crate) fn substitute(
+        text: &str,
+        erase: usize,
+        keyword: &str,
+        modifiers: &[VIRTUAL_KEY],
+        target: (usize, usize),
+        cancelled: &std::sync::atomic::AtomicBool,
+        password: bool,
+        vault: Option<VaultInput<'_>>,
+    ) -> Result<()> {
+        if erase > 256 || text.encode_utf16().count() > 16_384 {
+            bail!("Substitution exceeds input limit");
+        }
+        let destination = Destination {
+            target,
+            cancelled,
+            vault,
+        };
+        // Earlier physical keys must arrive before completing an IME composition.
+        std::thread::sleep(Duration::from_millis(12));
+        destination.check()?;
+        let mut ime = korean_input(keyword, target)?;
+        let rendered = ime.as_ref().and_then(|g| g.rendered.as_ref());
+        let (keyword, erase) =
+            rendered.map_or((keyword, erase), |s| (s.as_str(), s.chars().count()));
+        if !password
+            && !keyword.contains(['\r', '\n'])
+            && replace_native(text, erase, keyword, &destination)?
+        {
+            restore_ime(&mut ime);
+        } else {
+            let mut packet = replacement_packet(text, erase, modifiers);
+            let result = destination.submit(|| send_packet(&packet));
             packet.fill(INPUT::default());
             if ime.as_ref().is_some_and(|g| g.original.is_some()) && result.is_ok() {
                 std::thread::sleep(Duration::from_millis(12));
             }
             restore_ime(&mut ime);
-            if result.is_err() {
-                self.restore_clipboard();
-            }
             result?;
-            if id != 0 {
-                send_packet(&[key_input(VK_F24, id as u16, KEYEVENTF_KEYUP, END_TAG)])?;
-            }
-            Ok(())
         }
-    }
-    impl Drop for InjectionSession {
-        fn drop(&mut self) {
-            self.restore_clipboard();
-            unsafe {
-                let _ = DestroyWindow(self.owner);
-            }
-        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -795,7 +522,7 @@ mod windows_impl {
         }
         #[test]
         fn password_packet_uses_unicode_without_a_paste_shortcut() {
-            let packet = replacement_packet("synthetic", 4, &[VK_LSHIFT], false, true);
+            let packet = replacement_packet("synthetic", 4, &[VK_LSHIFT]);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_BACK).count(), 8);
             assert!(!keys.iter().any(|k| k.wVk == VK_LCONTROL));
@@ -807,22 +534,21 @@ mod windows_impl {
             );
         }
         #[test]
-        fn unicode_newlines_are_real_enter_keys_and_surrogates_are_pairs() {
-            let packet = replacement_packet("한\n😀", 6, &[VK_LSHIFT], false, true);
+        fn unicode_newlines_and_tabs_are_text_and_surrogates_are_pairs() {
+            let packet = replacement_packet("한\n\t😀", 6, &[VK_LSHIFT]);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_BACK).count(), 12);
             assert!(keys
                 .iter()
                 .filter(|k| k.wVk == VK_BACK)
                 .all(|k| k.wScan != 0));
-            assert_eq!(keys.iter().filter(|k| k.wVk == VK_RETURN).count(), 2);
+            assert!(!keys.iter().any(|k| k.wVk == VK_RETURN || k.wVk == VK_TAB));
             assert_eq!(
                 keys.iter()
                     .filter(|k| k.dwFlags.contains(KEYEVENTF_UNICODE))
                     .count(),
-                6
+                10
             );
-            assert_eq!(keys.last().unwrap().dwExtraInfo, END_TAG);
         }
         #[test]
         fn mixed_line_endings_are_normalized() {

@@ -17,4 +17,4 @@ totp-rs = { version = "5.7", features = ["otpauth", "zeroize"] }
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_RemoteDesktop"] }
+windows = { workspace = true, features = ["Win32_Security_Authorization", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation"] }

@@ -20,15 +20,15 @@ import win32process
 
 ROOT = Path(__file__).resolve().parents[1]
 if "--all" in sys.argv:
-    for arguments in ([], ["--notepad"], ["--clipboard-path"]):
+    for arguments in ([], ["--notepad"], ["--unicode-path"]):
         completed = subprocess.run([sys.executable, __file__, *arguments], cwd=ROOT, stdin=subprocess.DEVNULL)
         if completed.returncode:
             sys.exit(completed.returncode)
     sys.exit(0)
 NOTEPAD = "--notepad" in sys.argv
 BASELINE = "--baseline" in sys.argv
-CLIPBOARD_PATH = "--clipboard-path" in sys.argv
-OUT = ROOT / "docs" / "native-input" / (("notepad" if NOTEPAD else "clipboard" if CLIPBOARD_PATH else "edit") + ("-baseline" if BASELINE else ""))
+UNICODE_PATH = "--unicode-path" in sys.argv or "--clipboard-path" in sys.argv
+OUT = ROOT / "docs" / "native-input" / (("notepad" if NOTEPAD else "unicode" if UNICODE_PATH else "edit") + ("-baseline" if BASELINE else ""))
 OUT.mkdir(parents=True, exist_ok=True)
 TAG = 0x43485453
 user = c.WinDLL("user32", use_last_error=True)
@@ -230,14 +230,14 @@ try:
         window = gui.CreateWindowEx(0, "STATIC", "Challa native input regression", con.WS_OVERLAPPEDWINDOW | con.WS_VISIBLE, 120, 120, 750, 420, 0, 0, 0, None)
         edit_class = "EDIT"
         edit_instance = 0
-        if CLIPBOARD_PATH:
+        if UNICODE_PATH:
             template = WNDCLASS()
             user.GetClassInfoW.argtypes = [w.HANDLE, w.LPCWSTR, c.POINTER(WNDCLASS)]
             user.RegisterClassW.argtypes = [c.POINTER(WNDCLASS)]
             kernel.GetModuleHandleW.argtypes = [w.LPCWSTR]
             kernel.GetModuleHandleW.restype = w.HANDLE
             assert user.GetClassInfoW(None, "EDIT", c.byref(template))
-            edit_class = "ChallaClipboardProbe"
+            edit_class = "ChallaUnicodeProbe"
             template.class_name = edit_class
             template.instance = kernel.GetModuleHandleW(None)
             edit_instance = template.instance
@@ -290,7 +290,8 @@ try:
     check("after_korean_emoji_and_newline", edit, ":challa", "앞선 한글 😀\n다음 문장 " + intro, True, prefix="앞선 한글 😀\r\n다음 문장 ")
     check("burst_with_tail", edit, ":challaXYZ", intro + "XYZ", True)
     check("multiple_burst_expansions", edit, ":challa :emoji", intro + " 안녕 😀", True)
-    # Seed Unicode + HTML formats, then verify both survive a delayed restore.
+    # Seed Unicode and HTML, then verify that the engine leaves both formats untouched.
+    clipboard_sequence = None
     if original is not None:
         cb.OpenClipboard(window)
         cb.EmptyClipboard()
@@ -298,17 +299,18 @@ try:
         html = cb.RegisterClipboardFormat("HTML Format")
         cb.SetClipboardData(html, b"<b>clipboard regression</b>\0")
         cb.CloseClipboard()
+        clipboard_sequence = user.GetClipboardSequenceNumber()
     check("multiline_signature", edit, ":sig ", "감사합니다.\nChalla 드림")
-    check("large_clipboard_payload", edit, ":long", "안전한 긴 문장입니다.\n" * 30, True)
-    pump(1.2)
+    check("large_multiline_payload", edit, ":long", "안전한 긴 문장입니다.\n" * 30, True)
     if original is not None:
+        assert user.GetClipboardSequenceNumber() == clipboard_sequence
         cb.OpenClipboard(window)
         try:
             assert cb.GetClipboardData(con.CF_UNICODETEXT) == "Challa regression clipboard sentinel"
             assert cb.GetClipboardData(html).startswith(b"<b>clipboard regression</b>")
         finally:
             cb.CloseClipboard()
-        results.append({"scenario": "clipboard_text_and_html_restored", "passed": True})
+        results.append({"scenario": "clipboard_text_and_html_untouched", "passed": True})
     check("signature_with_fast_tail", edit, ":sig XYZ", "감사합니다.\nChalla 드림XYZ", True)
     check("enter_trigger", edit, ":enter\r", "엔터 완료", True)
     check("tab_trigger", edit, ":tab\t", "탭 완료", True)
@@ -337,7 +339,7 @@ try:
     pump(0.15)
     assert value(edit) == ":chllaa", repr(value(edit))
     results.append({"scenario": "cursor_move_cancels_prefix", "passed": True})
-    # Copying while the restore timer is pending must preserve the new user's clipboard.
+    # A new copy after substitution must remain in the clipboard.
     check("long_payload_before_external_copy", edit, ":long", "안전한 긴 문장입니다.\n" * 30, True)
     if original is not None:
         cb.OpenClipboard(window); cb.EmptyClipboard(); cb.SetClipboardText("newer clipboard", con.CF_UNICODETEXT); cb.CloseClipboard()

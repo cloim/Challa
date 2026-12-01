@@ -14,7 +14,6 @@ struct Metrics {
     errors: AtomicU64,
     recent_error: AtomicBool,
     recent_error_kind: AtomicUsize,
-    worker_window: AtomicUsize,
 }
 #[derive(Debug, serde::Serialize)]
 pub struct EngineMetrics {
@@ -206,7 +205,7 @@ mod windows_impl {
     use crate::privacy_guard::input_target;
     use crate::SnippetContent;
     use std::cell::RefCell;
-    use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+    use std::sync::mpsc::{sync_channel, SyncSender};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::*;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -218,8 +217,74 @@ mod windows_impl {
 
     const FAILED: u32 = WM_APP + 1;
     const REPLAY: u32 = WM_APP + 2;
+    const REPLAY_FINISHED: u32 = WM_APP + 3;
     // Explicit marker is used only by debug-build native regression tests.
     const TEST_TAG: usize = 0x43485453;
+
+    #[derive(Default)]
+    struct ReplayMarkers {
+        key: AtomicUsize,
+        forwarded_key: AtomicUsize,
+        input_finished: AtomicUsize,
+        finished: AtomicUsize,
+    }
+
+    fn take_marker(expected: &AtomicUsize, key: &KBDLLHOOKSTRUCT) -> bool {
+        key.flags.contains(LLKHF_INJECTED)
+            && !key.flags.contains(LLKHF_LOWER_IL_INJECTED)
+            && key.dwExtraInfo != 0
+            && expected
+                .compare_exchange(key.dwExtraInfo, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    #[test]
+    fn a_replay_marker_is_accepted_only_for_one_pending_event() {
+        let expected = AtomicUsize::new(73);
+        let mut key = KBDLLHOOKSTRUCT {
+            dwExtraInfo: 73,
+            ..Default::default()
+        };
+        assert!(!take_marker(&expected, &key));
+        key.flags = LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED;
+        assert!(!take_marker(&expected, &key));
+        key.flags = LLKHF_INJECTED;
+        key.dwExtraInfo = 74;
+        assert!(!take_marker(&expected, &key));
+        key.dwExtraInfo = 73;
+        assert!(take_marker(&expected, &key));
+        assert!(!take_marker(&expected, &key));
+    }
+
+    fn send_replay(mut input: INPUT, expected: &AtomicUsize) -> anyhow::Result<()> {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        let mut bytes = [0u8; std::mem::size_of::<usize>()];
+        // SAFETY: the buffer is writable for its entire declared length and the system RNG takes no handle.
+        unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+        let marker = usize::from_ne_bytes(bytes);
+        if marker == 0 || [INPUT_TAG, REPLAY_TAG, TEST_TAG].contains(&marker) {
+            anyhow::bail!("Invalid replay marker");
+        }
+        input.Anonymous.ki.dwExtraInfo = marker;
+        expected.store(marker, Ordering::Release);
+        if let Err(error) = send_packet(&[input]) {
+            let _ = expected.compare_exchange(marker, 0, Ordering::AcqRel, Ordering::Acquire);
+            return Err(error);
+        }
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while expected.load(Ordering::Acquire) == marker && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if expected
+            .compare_exchange(marker, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            anyhow::bail!("Input replay was not acknowledged");
+        }
+        Ok(())
+    }
     struct Task {
         id: usize,
         text: Zeroizing<String>,
@@ -254,6 +319,8 @@ mod windows_impl {
         suppressed_up: [bool; 256],
         busy: Arc<AtomicBool>,
         replay_depth: usize,
+        replay_markers: Arc<ReplayMarkers>,
+        physical_suffix: usize,
         spool: Sender<((usize, usize), Vec<INPUT>)>,
     }
     thread_local! { static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) }; }
@@ -417,6 +484,10 @@ mod windows_impl {
             if vk == VK_BACK {
                 if let Ok(mut b) = self.hook.buffer.try_lock() {
                     b.pop_back();
+                    self.physical_suffix = self.physical_suffix.saturating_sub(1);
+                    if key.flags.contains(LLKHF_INJECTED) {
+                        self.physical_suffix = 0;
+                    }
                 }
                 return false;
             }
@@ -483,7 +554,16 @@ mod windows_impl {
             let Ok(mut buffer) = self.hook.buffer.try_lock() else {
                 return false;
             };
+            buffer.check_timeout_and_clear();
+            if buffer.is_empty() {
+                self.physical_suffix = 0;
+            }
             buffer.push(ch);
+            self.physical_suffix = if key.flags.contains(LLKHF_INJECTED) {
+                0
+            } else {
+                (self.physical_suffix + 1).min(buffer.len())
+            };
             let content = Zeroizing::new(buffer.as_string());
             let Some(matcher) = self.hook.matcher.as_ref() else {
                 return false;
@@ -527,6 +607,9 @@ mod windows_impl {
             let (text, vault_generation) = match matched.snippet.content {
                 SnippetContent::PlainText(text) => (Zeroizing::new(text), None),
                 SnippetContent::BitwardenRef { item_id, field } => {
+                    if self.physical_suffix < matched.backspace_count {
+                        return false;
+                    }
                     let Some(vault) = self.hook.bitwarden.as_ref() else {
                         return false;
                     };
@@ -595,14 +678,8 @@ mod windows_impl {
             let Some(ctx) = slot.as_mut() else {
                 return false;
             };
-            if key.dwExtraInfo == REPLAY_DONE_TAG {
-                ctx.replay_depth = ctx.replay_depth.saturating_sub(1);
-                if ctx.pending.is_none() && !ctx.replay.is_empty() {
-                    let _ = PostThreadMessageW(GetCurrentThreadId(), REPLAY, WPARAM(0), LPARAM(0));
-                }
-                return true;
-            }
-            if key.dwExtraInfo == END_TAG {
+            let injected = key.flags.contains(LLKHF_INJECTED);
+            if take_marker(&ctx.replay_markers.input_finished, key) {
                 if ctx
                     .pending
                     .as_ref()
@@ -612,7 +689,11 @@ mod windows_impl {
                 }
                 return true;
             }
-            if key.dwExtraInfo == INPUT_TAG {
+            if take_marker(&ctx.replay_markers.forwarded_key, key)
+                || (injected
+                    && !key.flags.contains(LLKHF_LOWER_IL_INJECTED)
+                    && key.dwExtraInfo == INPUT_TAG)
+            {
                 let moved = ctx
                     .pending
                     .as_ref()
@@ -621,16 +702,16 @@ mod windows_impl {
                 return moved
                     || (protected && !MODIFIERS.contains(&VIRTUAL_KEY(key.vkCode as u16)));
             }
-            if key.flags.0 & 0x10 != 0
-                && key.dwExtraInfo != REPLAY_TAG
-                && !(cfg!(debug_assertions) && key.dwExtraInfo == TEST_TAG)
-            {
+            let replay = take_marker(&ctx.replay_markers.key, key);
+            if injected && !replay && !(cfg!(debug_assertions) && key.dwExtraInfo == TEST_TAG) {
                 // Other expanders, accessibility tools and paste operations invalidate our prefix.
                 ctx.clear();
                 return false;
             }
+            let mut key = *key;
+            key.dwExtraInfo = if replay { REPLAY_TAG } else { 0 };
             let result = ctx.process(
-                key,
+                &key,
                 wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN,
             );
             ctx.hook.metrics.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -709,6 +790,8 @@ mod windows_impl {
             let busy = Arc::new(AtomicBool::new(false));
             let spool_busy = Arc::clone(&busy);
             let spool_alive = Arc::clone(&alive);
+            let replay_markers = Arc::new(ReplayMarkers::default());
+            let spool_markers = Arc::clone(&replay_markers);
             let (spool, replay_receiver) =
                 std::sync::mpsc::channel::<((usize, usize), Vec<INPUT>)>();
             let replay_worker = std::thread::spawn(move || {
@@ -722,82 +805,76 @@ mod windows_impl {
                         if !spool_alive.load(Ordering::Acquire) || input_target() != target {
                             break;
                         }
-                        if send_packet(&[input]).is_err() {
+                        // Replay entries are generated by key_input. The original
+                        // trigger of a failed match is forwarded without rematching.
+                        let marker = if input.Anonymous.ki.dwExtraInfo == INPUT_TAG {
+                            &spool_markers.forwarded_key
+                        } else {
+                            &spool_markers.key
+                        };
+                        if send_replay(input, marker).is_err() {
                             break;
                         }
                         // Preserve a real key transition interval instead of compressing
                         // the physical tail into a zero-time TSF burst.
                         std::thread::sleep(Duration::from_millis(2));
                     }
-                    let _ = send_packet(&[key_input(VK_F24, 0, KEYEVENTF_KEYUP, REPLAY_DONE_TAG)]);
+                    spool_markers.finished.fetch_add(1, Ordering::Release);
+                    let _ = PostThreadMessageW(thread_id, REPLAY_FINISHED, WPARAM(0), LPARAM(0));
                 }
             });
             let privacy = Arc::clone(&hook.privacy_guard);
             let events = hook.event_sender.clone();
             let metrics = Arc::clone(&hook.metrics);
             let vault = hook.bitwarden.clone();
+            let input_markers = Arc::clone(&replay_markers);
             let worker = std::thread::spawn(move || {
-                let Ok(mut session) = InjectionSession::new() else {
-                    return;
-                };
-                metrics
-                    .worker_window
-                    .store(session.owner.0 as usize, Ordering::Release);
-                loop {
-                    pump_clipboard_messages();
-                    match receiver
-                        .recv_timeout(session.clipboard_wait().min(Duration::from_millis(5)))
+                while let Ok(task) = receiver.recv() {
+                    let authorization = match (task.vault_generation, vault.as_deref()) {
+                        (Some(epoch), Some(vault)) => Some((vault, epoch)),
+                        _ => None,
+                    };
+                    let result = if task.cancelled.load(Ordering::Acquire)
+                        || privacy.is_input_blocked()
+                        || (task.vault_generation.is_some() && authorization.is_none())
                     {
-                        Ok(task) => {
-                            let result = if task.cancelled.load(Ordering::Acquire)
-                                || privacy.is_input_blocked()
-                                || task.vault_generation.is_some_and(|generation| {
-                                    !vault.as_ref().is_some_and(|v| v.is_current(generation))
-                                }) {
-                                Err(anyhow::anyhow!("Substitution cancelled after focus change"))
-                            } else {
-                                session.substitute(
-                                    &task.text,
-                                    task.erase,
-                                    &task.expected,
-                                    &task.modifiers,
-                                    task.target,
-                                    task.id,
-                                    &task.cancelled,
-                                    task.password,
-                                )
-                            };
-                            if let Err(error) = result {
-                                metrics.recent_error_kind.store(
-                                    super::substitution_error_kind(&error.to_string()),
-                                    Ordering::Release,
-                                );
-                                metrics.recent_error.store(true, Ordering::Release);
-                                metrics.errors.fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!("Substitution failed: {error}");
-                                let _ = PostThreadMessageW(
-                                    thread_id,
-                                    FAILED,
-                                    WPARAM(task.id),
-                                    LPARAM(0),
-                                );
-                            } else {
-                                metrics.recent_error.store(false, Ordering::Release);
-                                metrics.substitutions.fetch_add(1, Ordering::Relaxed);
-                                if let Some(ref events) = events {
-                                    let _ = events.send(EngineEvent::KeywordMatched(task.keyword));
-                                }
-                            }
-                            if let Some(events) = &events {
-                                let _ = events.send(EngineEvent::StatusChanged);
-                            }
+                        Err(anyhow::anyhow!("Substitution cancelled after focus change"))
+                    } else {
+                        substitute(
+                            &task.text,
+                            task.erase,
+                            &task.expected,
+                            &task.modifiers,
+                            task.target,
+                            &task.cancelled,
+                            task.password,
+                            authorization,
+                        )
+                        .and_then(|()| {
+                            send_replay(
+                                key_input(VK_F24, task.id as u16, KEYEVENTF_KEYUP, 0),
+                                &input_markers.input_finished,
+                            )
+                        })
+                    };
+                    if let Err(error) = result {
+                        metrics.recent_error_kind.store(
+                            super::substitution_error_kind(&error.to_string()),
+                            Ordering::Release,
+                        );
+                        metrics.recent_error.store(true, Ordering::Release);
+                        metrics.errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!("Substitution failed: {error}");
+                        let _ = PostThreadMessageW(thread_id, FAILED, WPARAM(task.id), LPARAM(0));
+                    } else {
+                        metrics.recent_error.store(false, Ordering::Release);
+                        metrics.substitutions.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref events) = events {
+                            let _ = events.send(EngineEvent::KeywordMatched(task.keyword));
                         }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if session.clipboard_wait().is_zero() {
-                                session.restore_clipboard();
-                            }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                    if let Some(events) = &events {
+                        let _ = events.send(EngineEvent::StatusChanged);
                     }
                 }
             });
@@ -821,6 +898,8 @@ mod windows_impl {
                     suppressed_up: [false; 256],
                     busy,
                     replay_depth: 0,
+                    replay_markers,
+                    physical_suffix: 0,
                     spool,
                 })
             });
@@ -865,9 +944,11 @@ mod windows_impl {
                             }
                         }
                     });
-                } else if msg.message == REPLAY {
+                } else if msg.message == REPLAY || msg.message == REPLAY_FINISHED {
                     CONTEXT.with(|s| {
                         if let Some(ctx) = s.borrow_mut().as_mut() {
+                            let finished = ctx.replay_markers.finished.swap(0, Ordering::AcqRel);
+                            ctx.replay_depth = ctx.replay_depth.saturating_sub(finished);
                             if ctx.pending.is_none() && !ctx.replay.is_empty() {
                                 let keys = std::mem::take(&mut ctx.replay);
                                 ctx.replay_depth += 1;
@@ -917,8 +998,7 @@ mod windows_impl {
                     ctx.finish(true);
                 }
             });
-            // A foreign clipboard delayed renderer can stall GetClipboardData.
-            // Cancelled work cannot inject after shutdown; never wait on that owner.
+            // SendInput and Win32 messages may still be unwinding after the hook stops.
             if worker.is_finished() {
                 let _ = worker.join();
             }
@@ -939,36 +1019,6 @@ mod tests {
             .start()
             .unwrap();
         assert!(handle.is_active());
-        // Clipboard notifications are synchronous window messages. A thread
-        // blocked only on recv() would make another app's EmptyClipboard hang.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while handle.metrics.worker_window.load(Ordering::Acquire) == 0
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let owner = handle.metrics.worker_window.load(Ordering::Acquire);
-        assert_ne!(owner, 0);
-        unsafe {
-            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::{
-                SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
-            };
-            assert_ne!(
-                SendMessageTimeoutW(
-                    HWND(owner as *mut _),
-                    WM_NULL,
-                    WPARAM(0),
-                    LPARAM(0),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    100,
-                    None
-                )
-                .0,
-                0,
-                "Clipboard owner must acknowledge messages while idle"
-            );
-        }
         handle.set_paused(true);
         assert!(handle.is_paused());
         handle.stop();

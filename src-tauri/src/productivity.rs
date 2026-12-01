@@ -593,25 +593,21 @@ pub async fn submit_quick(
     let injection_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         interactive::restore(request.target, request.pid).map_err(|e| e.to_string())?;
-        if matches!(snippet.content, SnippetContent::BitwardenRef { .. })
-            && !vault.is_current(generation)
-        {
+        let is_vault_field = matches!(snippet.content, SnippetContent::BitwardenRef { .. });
+        if is_vault_field && !vault.is_current(generation) {
             return Err("보관함이 잠겼어요".into());
         }
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let done = std::sync::Arc::new(AtomicBool::new(false));
         let guard_cancelled = cancelled.clone();
         let guard_done = done.clone();
-        let guard_vault = vault.clone();
         let target = request.target;
-        let is_secret = matches!(snippet.content, SnippetContent::BitwardenRef { .. });
         let guard = std::thread::spawn(move || {
             while !guard_done.load(Ordering::Acquire) {
                 let state = injection_app.state::<AppState>();
                 if interactive::current_target() != target
                     || !get_engine_status_from(&state).0
                     || get_engine_status_from(&state).1
-                    || (is_secret && !guard_vault.is_current(generation))
                 {
                     guard_cancelled.store(true, Ordering::Release);
                     break;
@@ -625,6 +621,7 @@ pub async fn submit_quick(
             request.target,
             privacy.as_ref(),
             &cancelled,
+            is_vault_field.then_some((vault.as_ref(), generation)),
         )
         .map_err(|e| e.to_string());
         done.store(true, Ordering::Release);

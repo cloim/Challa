@@ -29,25 +29,54 @@ trait CliRunner: Send + Sync {
         profile: &Path,
         args: &[&str],
         env: &[(&str, &str)],
-        is_cancelled: &dyn Fn() -> bool,
+        execution: &Execution<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, Error>;
+}
+
+struct Execution<'a> {
+    client: &'a BitwardenClient,
+    epoch: u64,
+}
+
+impl Execution<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.client.generation() != self.epoch
+    }
+
+    fn start<T>(&self, spawn: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        let _action = self.client.actions.read().map_err(|_| Error::VaultLocked)?;
+        if self.is_cancelled() {
+            return Err(Error::VaultLocked);
+        }
+        spawn()
+    }
 }
 impl Cli {
     fn discover() -> Option<Self> {
         let paths = std::env::var_os("PATH")?;
+        #[cfg(windows)]
+        let trusted = crate::trusted_cli::TrustedPaths::for_current_user()?;
+        #[cfg(windows)]
+        let resolve = |path: &Path| trusted.executable(path);
+        #[cfg(not(windows))]
+        let resolve = |path: &Path| {
+            (path.is_absolute() && path.is_file())
+                .then(|| path.canonicalize().ok())
+                .flatten()
+        };
         for dir in std::env::split_paths(&paths) {
             let native = dir.join(if cfg!(windows) { "bw.exe" } else { "bw" });
-            if native.is_file() {
+            if let Some(program) = resolve(&native) {
                 return Some(Self {
-                    program: native,
+                    program,
                     script: None,
                 });
             }
             let node = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
             let script = dir.join("node_modules/@bitwarden/cli/build/bw.js");
-            if node.is_file() && script.is_file() {
+            if let (Some(program), Some(script)) = (resolve(&node), resolve(&script)) {
                 return Some(Self {
-                    program: node,
+                    program,
                     script: Some(script),
                 });
             }
@@ -61,11 +90,24 @@ impl CliRunner for Cli {
         profile: &Path,
         args: &[&str],
         env: &[(&str, &str)],
-        is_cancelled: &dyn Fn() -> bool,
+        execution: &Execution<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        if is_cancelled() {
+        if execution.is_cancelled() {
             return Err(Error::VaultLocked);
         }
+        #[cfg(windows)]
+        let system_path = {
+            let trusted = crate::trusted_cli::TrustedPaths::for_current_user()
+                .ok_or(Error::CliUnavailable)?;
+            if trusted.executable(&self.program).as_deref() != Some(self.program.as_path())
+                || self.script.as_ref().is_some_and(|script| {
+                    trusted.executable(script).as_deref() != Some(script.as_path())
+                })
+            {
+                return Err(Error::CliUnavailable);
+            }
+            crate::trusted_cli::system_directory().ok_or(Error::CliUnavailable)?
+        };
         #[cfg(windows)]
         let working = crate::profile::WorkingProfile::open(profile)?;
         #[cfg(windows)]
@@ -90,6 +132,7 @@ impl CliRunner for Cli {
             "BW_CLIENTSECRET",
             "CHALLA_BW_PASSWORD",
             "NODE_OPTIONS",
+            "NODE_PATH",
         ] {
             command.env_remove(key);
         }
@@ -99,9 +142,12 @@ impl CliRunner for Cli {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
+            command
+                .creation_flags(0x08000000)
+                .current_dir(&system_path)
+                .env("PATH", &system_path);
         }
-        let mut child = command.spawn().map_err(|_| Error::CliUnavailable)?;
+        let mut child = execution.start(|| command.spawn().map_err(|_| Error::CliUnavailable))?;
         let stdout = child.stdout.take().ok_or(Error::CommandFailed)?;
         let reader = std::thread::spawn(move || {
             let mut bytes = Zeroizing::new(Vec::new());
@@ -120,7 +166,7 @@ impl CliRunner for Cli {
         });
         let started = Instant::now();
         let result = loop {
-            if is_cancelled() {
+            if execution.is_cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
                 break Err(Error::VaultLocked);
@@ -156,6 +202,9 @@ impl CliRunner for Cli {
             .join()
             .map_err(|_| Error::InvalidResponse)?
             .map_err(|_| Error::InvalidResponse)?;
+        if result.is_ok() && execution.is_cancelled() {
+            return Err(Error::VaultLocked);
+        }
         #[cfg(windows)]
         if result.is_ok() {
             working.commit()?;
@@ -255,6 +304,7 @@ pub struct BitwardenClient {
     cli: Option<Arc<dyn CliRunner>>,
     profile: PathBuf,
     operation: Mutex<()>,
+    actions: RwLock<()>,
     state: RwLock<State>,
     generation: AtomicU64,
 }
@@ -352,6 +402,7 @@ impl BitwardenClient {
             cli,
             profile,
             operation: Mutex::new(()),
+            actions: RwLock::new(()),
             state: RwLock::new(State {
                 status,
                 session: None,
@@ -382,18 +433,25 @@ impl BitwardenClient {
         }
     }
     pub fn lock(&self) {
+        let _action = self
+            .actions
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut state) = self.state.write() {
-            state.session = None;
-            state.suspended_key = None;
-            if state.status == VaultStatus::Unlocked {
-                state.status = VaultStatus::Locked;
-            }
+        state.session = None;
+        state.suspended_key = None;
+        if state.status == VaultStatus::Unlocked {
+            state.status = VaultStatus::Locked;
         }
     }
     /// Drop plaintext caches and keep only a user-DPAPI-protected resume key in memory.
     #[cfg(windows)]
     pub fn suspend_for_system_lock(&self) -> Result<(), Error> {
+        let _action = self.actions.write().map_err(|_| Error::VaultLocked)?;
         let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
         if state.system_locked {
             return Ok(());
@@ -413,6 +471,7 @@ impl BitwardenClient {
     /// Resume only a session suspended by Windows locking. Manual lock clears its key.
     #[cfg(windows)]
     pub fn resume_after_system_unlock(&self) -> Result<bool, Error> {
+        let _action = self.actions.write().map_err(|_| Error::VaultLocked)?;
         let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
         if !state.system_locked {
             return Ok(false);
@@ -442,12 +501,36 @@ impl BitwardenClient {
     pub fn is_current(&self, generation: u64) -> bool {
         self.generation() == generation && self.status() == VaultStatus::Unlocked
     }
-    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let epoch = self.generation();
+    /// Hold the current authorization through the final input submission.
+    pub fn with_current_input<T>(
+        &self,
+        epoch: u64,
+        submit: impl FnOnce() -> T,
+    ) -> Result<T, Error> {
+        let _action = self.actions.try_read().map_err(|_| Error::VaultLocked)?;
+        if !self.is_current(epoch) {
+            return Err(Error::VaultLocked);
+        }
+        Ok(submit())
+    }
+
+    fn run_at(
+        &self,
+        epoch: u64,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let execution = Execution {
+            client: self,
+            epoch,
+        };
+        if execution.is_cancelled() {
+            return Err(Error::VaultLocked);
+        }
         self.cli
             .as_ref()
             .ok_or(Error::CliUnavailable)?
-            .run(&self.profile, args, env, &|| self.generation() != epoch)
+            .run(&self.profile, args, env, &execution)
     }
     pub fn inspect(&self) -> Result<VaultInfo, Error> {
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
@@ -458,14 +541,21 @@ impl BitwardenClient {
         struct Status {
             status: String,
         }
-        let bytes = self.run(&["status"], &[])?;
+        let epoch = self.generation();
+        let bytes = self.run_at(epoch, &["status"], &[])?;
         let result: Status = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
         let status = match result.status.as_str() {
             "unauthenticated" => VaultStatus::Unauthenticated,
             "locked" | "unlocked" => VaultStatus::Locked,
             _ => return Err(Error::InvalidResponse),
         };
-        self.state.write().map_err(|_| Error::VaultLocked)?.status = status;
+        {
+            let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
+            if epoch != self.generation() {
+                return Err(Error::VaultLocked);
+            }
+            state.status = status;
+        }
         Ok(self.info())
     }
     pub fn login(
@@ -475,6 +565,7 @@ impl BitwardenClient {
         client_secret: &str,
     ) -> Result<VaultInfo, Error> {
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
+        let epoch = self.generation();
         let server = server.trim();
         let client_id = client_id.trim();
         let client_secret = client_secret.trim();
@@ -498,7 +589,8 @@ impl BitwardenClient {
         // their published service endpoints explicitly instead of /api, /identity.
         match endpoint.as_str().trim_end_matches('/') {
             "https://vault.bitwarden.com" | "https://bitwarden.com" => {
-                self.run(
+                self.run_at(
+                    epoch,
                     &[
                         "config",
                         "server",
@@ -520,7 +612,8 @@ impl BitwardenClient {
                 )?;
             }
             "https://vault.bitwarden.eu" | "https://bitwarden.eu" => {
-                self.run(
+                self.run_at(
+                    epoch,
                     &[
                         "config",
                         "server",
@@ -542,24 +635,32 @@ impl BitwardenClient {
                 )?;
             }
             _ => {
-                self.run(&["config", "server", server], &[])?;
+                self.run_at(epoch, &["config", "server", server], &[])?;
             }
         }
-        self.run(
+        self.run_at(
+            epoch,
             &["login", "--apikey"],
             &[
                 ("BW_CLIENTID", client_id),
                 ("BW_CLIENTSECRET", client_secret),
             ],
         )?;
-        self.state.write().map_err(|_| Error::VaultLocked)?.status = VaultStatus::Locked;
+        {
+            let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
+            if epoch != self.generation() {
+                return Err(Error::VaultLocked);
+            }
+            state.status = VaultStatus::Locked;
+        }
         Ok(self.info())
     }
     pub fn unlock(&self, password: &str) -> Result<(), Error> {
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
         self.lock();
         let epoch = self.generation();
-        let bytes = self.run(
+        let bytes = self.run_at(
+            epoch,
             &["unlock", "--passwordenv", "CHALLA_BW_PASSWORD"],
             &[("CHALLA_BW_PASSWORD", password)],
         )?;
@@ -587,8 +688,15 @@ impl BitwardenClient {
     pub fn logout(&self) -> Result<VaultInfo, Error> {
         self.lock();
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
-        self.run(&["logout"], &[])?;
-        self.state.write().map_err(|_| Error::VaultLocked)?.status = VaultStatus::Unauthenticated;
+        let epoch = self.generation();
+        self.run_at(epoch, &["logout"], &[])?;
+        {
+            let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
+            if epoch != self.generation() {
+                return Err(Error::VaultLocked);
+            }
+            state.status = VaultStatus::Unauthenticated;
+        }
         Ok(self.info())
     }
     fn lease(&self) -> Result<(u64, Zeroizing<String>), Error> {
@@ -620,7 +728,7 @@ impl BitwardenClient {
         {
             return Ok(rows);
         }
-        let bytes = self.run(&["list", "items"], &[("BW_SESSION", &key)])?;
+        let bytes = self.run_at(epoch, &["list", "items"], &[("BW_SESSION", &key)])?;
         let items: Vec<Item> =
             serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
         let mut summaries: Vec<_> = items
@@ -638,15 +746,20 @@ impl BitwardenClient {
     }
     pub fn sync(&self) -> Result<(), Error> {
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
-        let (_, key) = self.lease()?;
-        // Drop stale values first. Failed sync cannot keep obsolete credentials enabled.
-        if let Ok(mut state) = self.state.write() {
-            if let Some(session) = state.session.as_mut() {
-                session.fields.clear();
-                session.summaries = None;
-            }
-        }
-        self.run(&["sync"], &[("BW_SESSION", &key)])?;
+        let (epoch, key) = {
+            let _action = self.actions.write().map_err(|_| Error::VaultLocked)?;
+            let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
+            let session = state.session.as_mut().ok_or(Error::VaultLocked)?;
+            session.fields.clear();
+            session.summaries = None;
+            // Invalidate queued copies of the old fields even if sync later fails.
+            let epoch = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            (epoch, session.key.clone())
+        };
+        self.run_at(epoch, &["sync"], &[("BW_SESSION", &key)])?;
         Ok(())
     }
     pub fn prepare(&self, references: &[VaultReference]) -> Result<(), Error> {
@@ -673,7 +786,7 @@ impl BitwardenClient {
             > 1;
         let mut summaries = None;
         if bulk {
-            let bytes = self.run(&["list", "items"], &[("BW_SESSION", &key)])?;
+            let bytes = self.run_at(epoch, &["list", "items"], &[("BW_SESSION", &key)])?;
             let all: Vec<Item> =
                 serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
             let mut rows: Vec<_> = all
@@ -695,7 +808,8 @@ impl BitwardenClient {
                 if bulk {
                     return Err(Error::ItemNotFound(reference.item_id.clone()));
                 }
-                let bytes = self.run(
+                let bytes = self.run_at(
+                    epoch,
                     &["get", "item", &reference.item_id],
                     &[("BW_SESSION", &key)],
                 )?;
@@ -929,7 +1043,7 @@ mod tests {
                 _: &Path,
                 args: &[&str],
                 env: &[(&str, &str)],
-                _: &dyn Fn() -> bool,
+                _: &Execution<'_>,
             ) -> Result<Zeroizing<Vec<u8>>, Error> {
                 if args[0] == "config" {
                     assert_eq!(args[2], "https://vault.example.com");
@@ -966,16 +1080,17 @@ mod tests {
             profile: &Path,
             args: &[&str],
             env: &[(&str, &str)],
-            _is_cancelled: &dyn Fn() -> bool,
+            execution: &Execution<'_>,
         ) -> Result<Zeroizing<Vec<u8>>, Error> {
             assert_eq!(profile, Path::new("isolated-test-profile"));
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            let (expected, response) = self
-                .replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected CLI call");
+            let (expected, response) = execution.start(|| {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.replies
+                    .lock()
+                    .map_err(|_| Error::Busy)?
+                    .pop_front()
+                    .ok_or(Error::CommandFailed)
+            })?;
             assert_eq!(args.join(" "), expected);
             for (_, value) in env {
                 assert!(!args.contains(value));
@@ -1005,6 +1120,7 @@ mod tests {
             cli: Some(mock.clone()),
             profile: "isolated-test-profile".into(),
             operation: Mutex::new(()),
+            actions: RwLock::new(()),
             state: RwLock::new(State {
                 status: VaultStatus::Locked,
                 session: None,
@@ -1081,9 +1197,66 @@ mod tests {
         client.unlock("test-password").unwrap();
         assert_eq!(client.list_items().unwrap().len(), 1);
         assert_eq!(client.list_items().unwrap().len(), 1);
+        let epoch = client.generation();
         client.sync().unwrap();
+        assert_eq!(client.status(), VaultStatus::Unlocked);
+        assert!(matches!(
+            client.with_current_input(epoch, || ()),
+            Err(Error::VaultLocked)
+        ));
         assert!(client.list_items().unwrap().is_empty());
         assert_eq!(mock.calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn stale_cli_start_is_rejected_after_lock() {
+        let (client, mock) = client(Vec::new(), None);
+        let epoch = client.generation();
+        let execution = Execution {
+            client: client.as_ref(),
+            epoch,
+        };
+        client.lock();
+        let mut started = false;
+        let result = execution.start(|| {
+            started = true;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::VaultLocked)));
+        assert!(!started);
+        assert!(matches!(
+            client.run_at(epoch, &["status"], &[]),
+            Err(Error::VaultLocked)
+        ));
+        assert_eq!(mock.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a local Bitwarden CLI installation; only resolves paths"]
+    fn detects_installed_cli_without_executing_it() {
+        assert!(Cli::discover().is_some());
+    }
+
+    #[test]
+    fn current_input_holds_authorization_only_during_submission() {
+        let (client, _) = client(Vec::new(), None);
+        {
+            let mut state = client.state.write().unwrap();
+            state.status = VaultStatus::Unlocked;
+        }
+        let epoch = client.generation();
+        assert!(client
+            .with_current_input(epoch, || client.actions.try_write().is_err())
+            .unwrap());
+        assert!(client.actions.try_write().is_ok());
+        client.lock();
+        let mut submitted = false;
+        assert!(matches!(
+            client.with_current_input(epoch, || submitted = true),
+            Err(Error::VaultLocked)
+        ));
+        assert!(!submitted);
     }
 
     #[test]

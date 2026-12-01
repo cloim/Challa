@@ -3,6 +3,8 @@ pub mod error;
 pub mod models;
 #[cfg(windows)]
 mod profile;
+#[cfg(windows)]
+mod trusted_cli;
 
 pub use client::BitwardenClient;
 pub use error::BitwardenError;
