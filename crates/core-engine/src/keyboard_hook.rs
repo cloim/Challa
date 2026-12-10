@@ -14,6 +14,7 @@ struct Metrics {
     errors: AtomicU64,
     recent_error: AtomicBool,
     recent_error_kind: AtomicUsize,
+    worker_window: AtomicUsize,
 }
 #[derive(Debug, serde::Serialize)]
 pub struct EngineMetrics {
@@ -205,7 +206,7 @@ mod windows_impl {
     use crate::privacy_guard::input_target;
     use crate::SnippetContent;
     use std::cell::RefCell;
-    use std::sync::mpsc::{sync_channel, SyncSender};
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::*;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -827,9 +828,39 @@ mod windows_impl {
             let events = hook.event_sender.clone();
             let metrics = Arc::clone(&hook.metrics);
             let vault = hook.bitwarden.clone();
+            let profiles = hook.profiles.clone();
             let input_markers = Arc::clone(&replay_markers);
             let worker = std::thread::spawn(move || {
-                while let Ok(task) = receiver.recv() {
+                // Without an owner window the clipboard is never touched; key input remains.
+                let mut clipboard = ClipboardSession::new().ok();
+                if let Some(session) = &clipboard {
+                    metrics
+                        .worker_window
+                        .store(session.owner.0 as usize, Ordering::Release);
+                }
+                loop {
+                    pump_clipboard_messages();
+                    let wait = clipboard
+                        .as_ref()
+                        .and_then(ClipboardSession::wait)
+                        .unwrap_or(Duration::from_millis(5))
+                        .min(Duration::from_millis(5));
+                    let task = match receiver.recv_timeout(wait) {
+                        Ok(task) => task,
+                        Err(RecvTimeoutError::Timeout) => {
+                            if let Some(session) = clipboard.as_mut() {
+                                if session.wait().is_some_and(|w| w.is_zero()) {
+                                    session.restore();
+                                }
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    let keys_only = profiles.as_ref().is_some_and(|p| {
+                        p.uses_key_input(&crate::interactive::application(task.target))
+                    });
+                    let paste = if keys_only { None } else { clipboard.as_mut() };
                     let authorization = match (task.vault_generation, vault.as_deref()) {
                         (Some(epoch), Some(vault)) => Some((vault, epoch)),
                         _ => None,
@@ -849,6 +880,7 @@ mod windows_impl {
                             &task.cancelled,
                             task.password,
                             authorization,
+                            paste,
                         )
                         .and_then(|()| {
                             send_replay(
@@ -1019,6 +1051,36 @@ mod tests {
             .start()
             .unwrap();
         assert!(handle.is_active());
+        // Clipboard notifications are synchronous window messages. A worker
+        // blocked only on recv() would make another app's EmptyClipboard hang.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while handle.metrics.worker_window.load(Ordering::Acquire) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let owner = handle.metrics.worker_window.load(Ordering::Acquire);
+        assert_ne!(owner, 0);
+        unsafe {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
+            };
+            assert_ne!(
+                SendMessageTimeoutW(
+                    HWND(owner as *mut _),
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    100,
+                    None
+                )
+                .0,
+                0,
+                "Clipboard owner must acknowledge messages while idle"
+            );
+        }
         handle.set_paused(true);
         assert!(handle.is_paused());
         handle.stop();

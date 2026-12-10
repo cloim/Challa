@@ -4,8 +4,11 @@ import { Modal } from "./modal/Modal.jsx";
 import { SelectControl } from "./SelectControl";
 import { profileLabels, saveProfiles, type ProfileSettings as Settings } from "../productivity";
 
-export function ProfileSettings({ settings, onClose, onSaved }: { settings: Settings; onClose: () => void; onSaved: () => void }) {
-  const [draft, setDraft] = useState<Settings>(structuredClone(settings));
+export function ProfileSettings({ settings, recentApplication, onClose, onSaved }: { settings: Settings; recentApplication?: string; onClose: () => void; onSaved: () => void }) {
+  const [draft, setDraft] = useState<Settings>({ ...structuredClone(settings), key_input_apps: [...(settings.key_input_apps ?? [])] });
+  const keyApps = draft.key_input_apps;
+  const setKeyApps = (key_input_apps: string[]) => setDraft({ ...draft, key_input_apps });
+  const recent = recentApplication?.toLowerCase().endsWith(".exe") && !keyApps.some(app => app.toLowerCase() === recentApplication.toLowerCase()) ? recentApplication : "";
   const [error, setError] = useState(""); const [saving, setSaving] = useState(false);
   const save = async () => {
     setSaving(true); setError("");
@@ -25,7 +28,18 @@ export function ProfileSettings({ settings, onClose, onSaved }: { settings: Sett
         <button className="icon-button h-10 w-10 text-rose-300" disabled={saving} aria-label={`앱 규칙 삭제 ${i + 1}`} onClick={() => setDraft({ ...draft, rules: draft.rules.filter((_, n) => n !== i) })}><Trash2 size={14} /></button>
       </div>)}
       <p className="leading-6 text-muted">앱 규칙은 실행 파일 이름을 기준으로 적용해요<br />브라우저의 웹사이트별 권한과는 별도로 사용합니다</p>
-      {error && <p role="alert" className="text-rose-300">{error}</p>}
+      <div className="flex flex-wrap items-center justify-between gap-2"><h3>키 입력으로 치환할 앱</h3><div className="flex flex-wrap gap-2">
+        {recent && <button className="secondary-button" disabled={saving || keyApps.length >= 100} onClick={() => setKeyApps([...keyApps, recent])}><Plus size={13} />{recent}</button>}
+        <button className="secondary-button" disabled={saving || keyApps.length >= 100} onClick={() => setKeyApps([...keyApps, ""])}><Plus size={13} />앱 추가</button>
+      </div></div>
+      <p className="leading-6 text-muted">스니펫은 기본적으로 클립보드에 잠시 넣어 한 번에 붙여넣고, 원래 클립보드는 1초 뒤 되돌려요<br />붙여넣기가 맞지 않는 앱은 여기에 추가하면 한 글자씩 입력하고 줄 바꿈은 Shift+Enter로 보내요</p>
+      {keyApps.length === 0 && <p className="py-3 text-center text-muted">모든 앱에서 붙여넣기로 치환해요</p>}
+      {keyApps.map((app, i) => <div key={i} className="flex items-center gap-2" data-ui-audit-row>
+        <input className="field min-w-0 flex-1" aria-label={`키 입력 앱 실행 파일 ${i + 1}`} placeholder="예: windowsterminal.exe" value={app} disabled={saving} onChange={e => setKeyApps(keyApps.map((a, n) => n === i ? e.target.value.trim() : a))} />
+        <button className="icon-button h-10 w-10 text-rose-300" disabled={saving} aria-label={`키 입력 앱 삭제 ${i + 1}`} onClick={() => setKeyApps(keyApps.filter((_, n) => n !== i))}><Trash2 size={14} /></button>
+      </div>)}
+      <p className="leading-6 text-muted">비밀번호 입력창과 보관함 값은 앱과 관계없이 클립보드를 쓰지 않아요</p>
+      {error &&<p role="alert" className="text-rose-300">{error}</p>}
     </div>
   </Modal>;
 }

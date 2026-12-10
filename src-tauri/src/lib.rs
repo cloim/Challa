@@ -437,6 +437,7 @@ pub fn run() {
                     .unwrap_or_default();
             settings.validate()?;
             let profiles = Arc::new(challa_core::profiles::ProfileContext::default());
+            profiles.set_key_input_apps(&settings.key_input_apps);
             let privacy = Arc::new(challa_core::WindowsPrivacyGuard::new());
             let (events_tx, events_rx) = std::sync::mpsc::channel();
             let matcher = Arc::new(Mutex::new(SnippetMatcher::from_snippets(snippets)));

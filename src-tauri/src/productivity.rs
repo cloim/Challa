@@ -363,6 +363,7 @@ pub async fn save_profiles(app: tauri::AppHandle, settings: ProfileSettings) -> 
             &state.storage_path.with_file_name("settings.dpapi"),
             &settings,
         )?;
+        state.profiles.set_key_input_apps(&settings.key_input_apps);
         *state.settings.lock().map_err(|e| e.to_string())? = settings;
         state.profiles.set_target(0, "common");
         Ok::<_, String>(())
@@ -593,6 +594,10 @@ pub async fn submit_quick(
     let injection_app = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         interactive::restore(request.target, request.pid).map_err(|e| e.to_string())?;
+        let paste = !injection_app
+            .state::<AppState>()
+            .profiles
+            .uses_key_input(&interactive::application(request.target));
         let is_vault_field = matches!(snippet.content, SnippetContent::BitwardenRef { .. });
         if is_vault_field && !vault.is_current(generation) {
             return Err("보관함이 잠겼어요".into());
@@ -622,6 +627,7 @@ pub async fn submit_quick(
             privacy.as_ref(),
             &cancelled,
             is_vault_field.then_some((vault.as_ref(), generation)),
+            paste,
         )
         .map_err(|e| e.to_string());
         done.store(true, Ordering::Release);

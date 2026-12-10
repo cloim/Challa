@@ -79,6 +79,7 @@ pub fn insert(
     privacy: &dyn crate::PrivacyChecker,
     cancelled: &AtomicBool,
     vault: Option<(&challa_bitwarden::BitwardenClient, u64)>,
+    paste: bool,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_millis(220);
     privacy.invalidate();
@@ -93,7 +94,12 @@ pub fn insert(
     {
         anyhow::bail!("입력창 보호 상태를 확인해 주세요");
     }
-    crate::injector::substitute(
+    let mut clipboard = if paste {
+        crate::injector::ClipboardSession::new().ok()
+    } else {
+        None
+    };
+    let result = crate::injector::substitute(
         text,
         expected.chars().count(),
         expected,
@@ -102,5 +108,11 @@ pub fn insert(
         cancelled,
         privacy.is_password_field_active(),
         vault,
-    )
+        clipboard.as_mut(),
+    );
+    // This thread owns the temporary clipboard until the target has read it.
+    if let Some(session) = clipboard.as_mut() {
+        session.finish(Duration::from_millis(1500));
+    }
+    result
 }

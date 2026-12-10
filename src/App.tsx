@@ -24,7 +24,7 @@ function IconButton({ label, children, onClick, disabled = false }: { label: str
 const bodyOf = (snippet: Snippet) => "PlainText" in snippet.content ? snippet.content.PlainText : `Bitwarden | ${fieldLabel(snippet.content.BitwardenRef.field)}`;
 
 export function App() {
-  const [product, setProduct] = useState<ProductivityState>({ settings: { active_profile: "work", rules: [] }, effective_profile: "work", application: "", readiness: {} });
+  const [product, setProduct] = useState<ProductivityState>({ settings: { active_profile: "work", rules: [], key_input_apps: [] }, effective_profile: "work", application: "", readiness: {} });
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [templateOpen, setTemplateOpen] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -232,7 +232,7 @@ export function App() {
       <button className="flex shrink-0 items-center gap-1.5 hover:text-ink" aria-label="버퍼 비우기" onClick={() => void clearBuffer().then(() => setToast(desktop ? "입력 버퍼를 지웠어요" : "데스크톱 앱에서 입력 버퍼를 관리해요")).catch(e => setToast(String(e)))}><ShieldCheck size={12} /><span className="max-[600px]:hidden">버퍼 비우기</span></button>
       <button className="flex shrink-0 items-center gap-1.5 hover:text-mint min-[601px]:hidden" onClick={() => navigate("settings")} aria-label="앱 설정"><Settings size={12} />설정</button>
     </footer>
-    {profilesOpen && <ProfileSettings settings={product.settings} onClose={() => setProfilesOpen(false)} onSaved={() => { void refresh(); setToast("작업 프로필을 저장했어요"); }} />}
+    {profilesOpen && <ProfileSettings settings={product.settings} recentApplication={product.application} onClose={() => setProfilesOpen(false)} onSaved={() => { void refresh(); setToast("작업 프로필을 저장했어요"); }} />}
     {draft && page === "library" && <Modal isOpen key={draft.id} title={isNew ? "새 스니펫" : "스니펫 편집"} size="md" storageKey="snippet-editor" closeOnOverlayClick={false} initialFocusRef={nameRef} onClose={() => { if (!saving) closeEditor(); }}
       footer={<>{!isNew && <button type="button" className="icon-button mr-auto text-rose-300" aria-label="스니펫 삭제" data-tip="스니펫 삭제" disabled={saving} onClick={() => setConfirmDelete(v => !v)}><Trash2 size={15} /></button>}{!isNew && dirty && <span className="text-[12px] text-muted max-[450px]:hidden">저장하지 않은 변경사항</span>}<button type="button" className="secondary-button" disabled={saving} onClick={closeEditor}>취소</button><button className="primary-button" type="submit" form="snippet-form" disabled={saving || !dirty}><Check size={14} />{saving ? "저장 중" : "저장"}</button></>}>
       <form id="snippet-form" className="flex flex-col gap-5" onSubmit={save} aria-label={isNew ? "새 스니펫 작성" : "스니펫 편집기"}>{editorFields}</form>

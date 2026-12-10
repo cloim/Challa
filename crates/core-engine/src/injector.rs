@@ -19,6 +19,7 @@ impl TextInjector {
                 &std::sync::atomic::AtomicBool::new(false),
                 false,
                 None,
+                None,
             )?;
         }
         #[cfg(not(target_os = "windows"))]
@@ -38,11 +39,26 @@ mod windows_impl {
     use super::*;
     use std::mem::size_of;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::core::w;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
     use windows::Win32::UI::Input::Ime::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use zeroize::Zeroizing;
+
+    pub(crate) fn pump_clipboard_messages() {
+        // Clipboard ownership sends synchronous WM_DESTROYCLIPBOARD/WM_RENDER*
+        // messages. An owner thread must pump even while waiting for more work.
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
 
     pub(crate) const INPUT_TAG: usize = 0x43484C41;
     pub(crate) const REPLAY_TAG: usize = 0x43484C43;
@@ -130,11 +146,22 @@ mod windows_impl {
             ));
         }
     }
+    /// How replacement text reaches a control without the native edit contract.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Delivery {
+        /// The text is already on the clipboard; one Ctrl+V inserts it.
+        Paste,
+        /// Unicode key input with Shift+Enter line breaks.
+        Keys,
+        /// Unicode key input that never sends Enter. Passwords and vault values.
+        SecretKeys,
+    }
+
     pub(crate) fn replacement_packet(
         text: &str,
         erase: usize,
         modifiers: &[VIRTUAL_KEY],
-        line_break_keys: bool,
+        delivery: Delivery,
     ) -> Vec<INPUT> {
         let mut packet = Vec::with_capacity(erase * 2 + text.len() * 2 + 24);
         // Side-specific modifiers only. Generic VK_SHIFT/VK_CONTROL aliases duplicate state.
@@ -144,11 +171,256 @@ mod windows_impl {
         for _ in 0..erase {
             key_pair(&mut packet, VK_BACK);
         }
-        unicode_packet(&mut packet, text, line_break_keys);
+        match delivery {
+            Delivery::Paste => {
+                packet.push(key_input(VK_LCONTROL, 0, KEYBD_EVENT_FLAGS(0), INPUT_TAG));
+                key_pair(&mut packet, VIRTUAL_KEY(0x56));
+                packet.push(key_input(VK_LCONTROL, 0, KEYEVENTF_KEYUP, INPUT_TAG));
+            }
+            Delivery::Keys => unicode_packet(&mut packet, text, true),
+            Delivery::SecretKeys => unicode_packet(&mut packet, text, false),
+        }
         for &vk in modifiers {
             packet.push(key_input(vk, 0, KEYBD_EVENT_FLAGS(0), INPUT_TAG));
         }
         packet
+    }
+
+    const CF_UNICODETEXT: u32 = 13;
+    struct ClipboardOpen;
+    impl ClipboardOpen {
+        fn open(owner: HWND) -> Result<Self> {
+            let deadline = Instant::now() + Duration::from_millis(60);
+            loop {
+                pump_clipboard_messages();
+                if unsafe { OpenClipboard(Some(owner)) }.is_ok() {
+                    return Ok(Self);
+                }
+                if Instant::now() >= deadline {
+                    bail!("Clipboard is busy");
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        }
+    }
+    impl Drop for ClipboardOpen {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    // Only independently copyable global-memory formats are admitted. If a bitmap,
+    // metafile or owner-drawn format cannot be preserved, the clipboard is left
+    // untouched and the substitution falls back to key input.
+    unsafe fn snapshot() -> Result<Vec<(u32, Zeroizing<Vec<u8>>)>> {
+        let mut formats = Vec::new();
+        let mut format = EnumClipboardFormats(0);
+        let mut total = 0;
+        while format != 0 {
+            if [2, 3, 9, 14, 0x80, 0x81, 0x82, 0x83].contains(&format) {
+                bail!("Non-memory clipboard format");
+            }
+            let handle = GetClipboardData(format)?;
+            let size = GlobalSize(HGLOBAL(handle.0));
+            total += size;
+            if size == 0 || total > 16 * 1024 * 1024 || formats.len() >= 128 {
+                bail!("Clipboard snapshot exceeds safe bounds");
+            }
+            let ptr = GlobalLock(HGLOBAL(handle.0));
+            if ptr.is_null() {
+                bail!("Clipboard data cannot be locked");
+            }
+            let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            formats.push((format, bytes));
+            format = EnumClipboardFormats(format);
+        }
+        Ok(formats)
+    }
+    unsafe fn put(format: u32, bytes: &[u8]) -> Result<()> {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let ptr = GlobalLock(memory);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(memory));
+            bail!("Clipboard allocation cannot be locked");
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        let _ = GlobalUnlock(memory);
+        if let Err(error) = SetClipboardData(format, Some(HANDLE(memory.0))) {
+            let _ = GlobalFree(Some(memory));
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    struct ClipboardBackup {
+        formats: Vec<(u32, Zeroizing<Vec<u8>>)>,
+        sequence: u32,
+        deadline: Instant,
+        text: Zeroizing<Vec<u16>>,
+    }
+
+    /// Clipboard owner for paste delivery. The owning thread must keep pumping
+    /// messages (`pump_clipboard_messages`) and call `restore` once `wait` is zero.
+    pub(crate) struct ClipboardSession {
+        pub(crate) owner: HWND,
+        backup: Option<ClipboardBackup>,
+    }
+    impl ClipboardSession {
+        /// The target reads the clipboard asynchronously after Ctrl+V.
+        const RESTORE_DELAY: Duration = Duration::from_secs(1);
+
+        pub(crate) fn new() -> Result<Self> {
+            let owner = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("Challa clipboard"),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            Ok(Self {
+                owner,
+                backup: None,
+            })
+        }
+        /// Time left before the original clipboard should be restored.
+        pub(crate) fn wait(&self) -> Option<Duration> {
+            self.backup
+                .as_ref()
+                .map(|b| b.deadline.saturating_duration_since(Instant::now()))
+        }
+        fn prepare(&mut self, text: &str) -> Result<()> {
+            self.restore();
+            // If restoration is temporarily blocked, keep the existing backup and use key input.
+            if self.backup.is_some() {
+                bail!("Prior clipboard restoration pending");
+            }
+            let open = ClipboardOpen::open(self.owner)?;
+            unsafe {
+                let formats = snapshot()?;
+                EmptyClipboard()?;
+                let wide: Zeroizing<Vec<u16>> =
+                    Zeroizing::new(crlf(text).encode_utf16().chain(Some(0)).collect());
+                let result = (|| -> Result<()> {
+                    // Keep snippet text out of Win+V history, cloud sync and clipboard managers.
+                    for name in [
+                        w!("CanIncludeInClipboardHistory"),
+                        w!("CanUploadToCloudClipboard"),
+                        w!("ExcludeClipboardContentFromMonitorProcessing"),
+                    ] {
+                        let format = RegisterClipboardFormatW(name);
+                        if format == 0 {
+                            bail!("Clipboard privacy format unavailable");
+                        }
+                        put(format, &0u32.to_ne_bytes())?;
+                    }
+                    let bytes =
+                        std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                    put(CF_UNICODETEXT, bytes)
+                })();
+                if result.is_err() {
+                    let _ = EmptyClipboard();
+                    for (format, bytes) in &formats {
+                        put(*format, bytes)?;
+                    }
+                    return result;
+                }
+                let sequence = GetClipboardSequenceNumber();
+                drop(open);
+                self.backup = Some(ClipboardBackup {
+                    formats,
+                    sequence,
+                    deadline: Instant::now() + Self::RESTORE_DELAY,
+                    text: wide,
+                });
+            }
+            Ok(())
+        }
+        pub(crate) fn restore(&mut self) {
+            let Some(backup) = self.backup.as_mut() else {
+                return;
+            };
+            // Closing a clipboard and Windows' synthesized text formats may advance
+            // the sequence. Ownership + exact payload distinguishes those changes
+            // from a user's newer copy operation, which is never overwritten.
+            if unsafe { GetClipboardOwner() }.ok() != Some(self.owner) {
+                self.backup = None;
+                return;
+            }
+            let Ok(_open) = ClipboardOpen::open(self.owner) else {
+                backup.deadline = Instant::now() + Duration::from_millis(100);
+                return;
+            };
+            if unsafe { GetClipboardOwner() }.ok() != Some(self.owner) {
+                self.backup = None;
+                return;
+            }
+            if unsafe { GetClipboardSequenceNumber() } != backup.sequence {
+                let still_ours = unsafe {
+                    GetClipboardData(CF_UNICODETEXT)
+                        .ok()
+                        .is_some_and(|handle| {
+                            let memory = HGLOBAL(handle.0);
+                            let size = GlobalSize(memory);
+                            if size < backup.text.len() * 2 || size > 1024 * 1024 {
+                                return false;
+                            }
+                            let ptr = GlobalLock(memory);
+                            if ptr.is_null() {
+                                return false;
+                            }
+                            let matches =
+                                std::slice::from_raw_parts(ptr as *const u16, backup.text.len())
+                                    == backup.text.as_slice();
+                            let _ = GlobalUnlock(memory);
+                            matches
+                        })
+                };
+                if !still_ours {
+                    self.backup = None;
+                    return;
+                }
+            }
+            unsafe {
+                if EmptyClipboard().is_err() {
+                    return;
+                }
+                for (format, bytes) in &backup.formats {
+                    if let Err(error) = put(*format, bytes) {
+                        tracing::error!("Clipboard restoration failed: {error}");
+                    }
+                }
+            }
+            self.backup = None;
+        }
+        /// Blocks this thread until the backup is restored, pumping owner messages.
+        pub(crate) fn finish(&mut self, limit: Duration) {
+            let deadline = Instant::now() + limit;
+            while self.wait().is_some_and(|wait| !wait.is_zero()) && Instant::now() < deadline {
+                pump_clipboard_messages();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.restore();
+        }
+    }
+    impl Drop for ClipboardSession {
+        fn drop(&mut self) {
+            self.restore();
+            unsafe {
+                let _ = DestroyWindow(self.owner);
+            }
+        }
     }
 
     fn crlf(text: &str) -> Zeroizing<String> {
@@ -431,6 +703,9 @@ mod windows_impl {
         }
     }
 
+    /// `clipboard` selects paste delivery for plain text. `None` keeps key input,
+    /// as configured per app. Passwords and vault values never use the clipboard.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn substitute(
         text: &str,
         erase: usize,
@@ -440,6 +715,7 @@ mod windows_impl {
         cancelled: &std::sync::atomic::AtomicBool,
         password: bool,
         vault: Option<VaultInput<'_>>,
+        clipboard: Option<&mut ClipboardSession>,
     ) -> Result<()> {
         if erase > 256 || text.encode_utf16().count() > 16_384 {
             bail!("Substitution exceeds input limit");
@@ -462,9 +738,31 @@ mod windows_impl {
         {
             restore_ime(&mut ime);
         } else {
-            let mut packet = replacement_packet(text, erase, modifiers, !password && vault.is_none());
+            let secret = password || vault.is_some();
+            // A clipboard that cannot be preserved (bitmap, busy owner) is left
+            // untouched; the snippet is typed as keys instead.
+            let paste = match clipboard {
+                Some(session) if !secret => match session.prepare(text) {
+                    Ok(()) => Some(session),
+                    Err(error) => {
+                        tracing::info!("Clipboard paste unavailable, using key input: {error}");
+                        None
+                    }
+                },
+                _ => None,
+            };
+            let delivery = match (&paste, secret) {
+                (Some(_), _) => Delivery::Paste,
+                (None, true) => Delivery::SecretKeys,
+                (None, false) => Delivery::Keys,
+            };
+            let mut packet = replacement_packet(text, erase, modifiers, delivery);
             let result = destination.submit(|| send_packet(&packet));
             packet.fill(INPUT::default());
+            if let (Some(session), Err(_)) = (paste, &result) {
+                // Nothing was pasted. Put the original clipboard back immediately.
+                session.restore();
+            }
             if ime.as_ref().is_some_and(|g| g.original.is_some()) && result.is_ok() {
                 std::thread::sleep(Duration::from_millis(12));
             }
@@ -542,7 +840,7 @@ mod windows_impl {
         }
         #[test]
         fn password_packet_uses_unicode_without_a_paste_shortcut() {
-            let packet = replacement_packet("synthetic", 4, &[VK_LSHIFT], false);
+            let packet = replacement_packet("synthetic", 4, &[VK_LSHIFT], Delivery::SecretKeys);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_BACK).count(), 8);
             assert!(!keys.iter().any(|k| k.wVk == VK_LCONTROL));
@@ -555,7 +853,7 @@ mod windows_impl {
         }
         #[test]
         fn plain_text_line_breaks_are_shift_enter_without_a_bare_submit_key() {
-            let packet = replacement_packet("a\r\nb\nc", 2, &[VK_RSHIFT], true);
+            let packet = replacement_packet("a\r\nb\nc", 2, &[VK_RSHIFT], Delivery::Keys);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_RETURN).count(), 4);
             let mut shift = false;
@@ -584,7 +882,7 @@ mod windows_impl {
         }
         #[test]
         fn vault_newlines_and_tabs_are_text_and_surrogates_are_pairs() {
-            let packet = replacement_packet("한\n\t😀", 6, &[VK_LSHIFT], false);
+            let packet = replacement_packet("한\n\t😀", 6, &[VK_LSHIFT], Delivery::SecretKeys);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_BACK).count(), 12);
             assert!(keys
@@ -602,6 +900,79 @@ mod windows_impl {
         #[test]
         fn mixed_line_endings_are_normalized() {
             assert_eq!(crlf("a\r\nb\nc\rd").as_str(), "a\r\nb\r\nc\r\nd");
+        }
+        #[test]
+        fn paste_packet_erases_then_sends_one_ctrl_v_without_text_keys() {
+            let packet = replacement_packet("first\nsecond", 3, &[VK_LSHIFT], Delivery::Paste);
+            let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
+            let order: Vec<_> = keys.iter().map(|k| (k.wVk, k.dwFlags)).collect();
+            assert_eq!(order[0], (VK_LSHIFT, KEYEVENTF_KEYUP));
+            assert!(order[1..7].iter().all(|(vk, _)| *vk == VK_BACK));
+            assert_eq!(
+                order[7..11],
+                [
+                    (VK_LCONTROL, KEYBD_EVENT_FLAGS(0)),
+                    (VIRTUAL_KEY(0x56), KEYBD_EVENT_FLAGS(0)),
+                    (VIRTUAL_KEY(0x56), KEYEVENTF_KEYUP),
+                    (VK_LCONTROL, KEYEVENTF_KEYUP),
+                ]
+            );
+            assert_eq!(order[11], (VK_LSHIFT, KEYBD_EVENT_FLAGS(0)));
+            assert_eq!(order.len(), 12);
+            assert!(!keys.iter().any(|k| k.dwFlags.contains(KEYEVENTF_UNICODE)));
+            assert!(!keys.iter().any(|k| k.wVk == VK_RETURN));
+        }
+
+        unsafe fn clipboard_text(owner: HWND) -> Option<Vec<u16>> {
+            let _open = ClipboardOpen::open(owner).ok()?;
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let memory = HGLOBAL(handle.0);
+            let ptr = GlobalLock(memory) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let units = GlobalSize(memory) / 2;
+            let text = std::slice::from_raw_parts(ptr, units).to_vec();
+            let _ = GlobalUnlock(memory);
+            Some(text.into_iter().take_while(|&u| u != 0).collect())
+        }
+
+        /// Touches the real clipboard and restores it. Run on an unlocked desktop:
+        /// `cargo test -p challa-core -- --ignored clipboard_session`
+        #[test]
+        #[ignore]
+        fn clipboard_session_pastes_privately_and_restores_the_original() {
+            let mut session = ClipboardSession::new().unwrap();
+            let original = unsafe {
+                let _open = ClipboardOpen::open(session.owner).unwrap();
+                snapshot()
+            };
+            let Ok(original) = original else {
+                eprintln!("Clipboard holds a non-memory format; paste falls back to keys");
+                assert!(session.prepare("line one\nline two").is_err());
+                return;
+            };
+            session.prepare("line one\nline two").unwrap();
+            assert!(session.wait().is_some());
+            let text = unsafe { clipboard_text(session.owner) }.unwrap();
+            assert_eq!(String::from_utf16_lossy(&text), "line one\r\nline two");
+            unsafe {
+                let _open = ClipboardOpen::open(session.owner).unwrap();
+                let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+                assert!(IsClipboardFormatAvailable(history).is_ok());
+            }
+            session.restore();
+            assert!(session.wait().is_none());
+            let restored = unsafe {
+                let _open = ClipboardOpen::open(session.owner).unwrap();
+                snapshot().unwrap()
+            };
+            for (format, bytes) in &original {
+                assert!(
+                    restored.iter().any(|(f, b)| f == format && b.as_slice() == bytes.as_slice()),
+                    "clipboard format {format} was not restored"
+                );
+            }
         }
     }
 }

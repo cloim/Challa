@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppRule {
@@ -11,14 +12,23 @@ pub struct AppRule {
 pub struct ProfileSettings {
     pub active_profile: String,
     pub rules: Vec<AppRule>,
+    /// Apps that receive snippets as key input instead of a clipboard paste.
+    pub key_input_apps: Vec<String>,
 }
 impl Default for ProfileSettings {
     fn default() -> Self {
         Self {
             active_profile: "work".into(),
             rules: Vec::new(),
+            key_input_apps: Vec::new(),
         }
     }
+}
+fn valid_application(application: &str) -> bool {
+    application.to_ascii_lowercase().ends_with(".exe")
+        && application.len() > 4
+        && application.len() <= 128
+        && !application.contains(['/', '\\', '*', '?', ':'])
 }
 impl ProfileSettings {
     pub fn validate(&self) -> Result<(), String> {
@@ -28,13 +38,19 @@ impl ProfileSettings {
         let mut apps = std::collections::HashSet::new();
         for rule in &self.rules {
             if !matches!(rule.profile.as_str(), "work" | "personal")
-                || !rule.application.to_ascii_lowercase().ends_with(".exe")
-                || rule.application.len() > 128
-                || rule.application.contains(['/', '\\', '*', '?', ':'])
+                || !valid_application(&rule.application)
                 || !apps.insert(rule.application.to_ascii_lowercase())
             {
                 return Err("중복 없이 앱 실행 파일 이름과 프로필을 지정해 주세요".into());
             }
+        }
+        let mut key_apps = std::collections::HashSet::new();
+        if self.key_input_apps.len() > 100
+            || !self.key_input_apps.iter().all(|application| {
+                valid_application(application) && key_apps.insert(application.to_ascii_lowercase())
+            })
+        {
+            return Err("키 입력으로 치환할 앱의 실행 파일 이름을 중복 없이 입력해 주세요".into());
         }
         Ok(())
     }
@@ -50,8 +66,23 @@ impl ProfileSettings {
 pub struct ProfileContext {
     active: AtomicU8,
     pid: AtomicU32,
+    key_input_apps: RwLock<Vec<String>>,
 }
 impl ProfileContext {
+    pub fn set_key_input_apps(&self, applications: &[String]) {
+        if let Ok(mut apps) = self.key_input_apps.write() {
+            *apps = applications
+                .iter()
+                .map(|a| a.to_ascii_lowercase())
+                .collect();
+        }
+    }
+    /// Clipboard paste is the default. Listed apps keep ordered key input.
+    pub fn uses_key_input(&self, application: &str) -> bool {
+        self.key_input_apps
+            .read()
+            .is_ok_and(|apps| apps.iter().any(|a| a.eq_ignore_ascii_case(application)))
+    }
     pub fn set(&self, profile: &str) {
         self.active.store(
             match profile {
@@ -97,6 +128,7 @@ mod tests {
                 application: "mail.exe".into(),
                 profile: "personal".into(),
             }],
+            key_input_apps: vec!["Terminal.exe".into()],
         };
         assert_eq!(settings.effective("MAIL.EXE"), "personal");
         assert_eq!(settings.effective("editor.exe"), "work");
@@ -104,7 +136,15 @@ mod tests {
         let mut invalid = settings.clone();
         invalid.rules.push(invalid.rules[0].clone());
         assert!(invalid.validate().is_err());
+        let mut invalid = settings.clone();
+        invalid.key_input_apps.push("terminal.EXE".into());
+        assert!(invalid.validate().is_err());
+        invalid.key_input_apps = vec!["C:\\tools\\app.exe".into()];
+        assert!(invalid.validate().is_err());
         let context = ProfileContext::default();
+        context.set_key_input_apps(&settings.key_input_apps);
+        assert!(context.uses_key_input("terminal.exe"));
+        assert!(!context.uses_key_input("chrome.exe"));
         context.set_target(10, "work");
         assert_eq!(context.for_process(10), "work");
         assert_eq!(context.for_process(11), "common");

@@ -3,18 +3,19 @@ import { desktop, type Snippet, type Trigger } from "./api";
 
 export const profileLabels: Record<string, string> = { common: "공통", work: "업무", personal: "개인" };
 export const readinessLabels: Record<string, string> = { ready: "사용 가능", template: "빈칸 입력", disabled: "사용 중지", paused: "엔진 일시 정지", engine_error: "엔진 확인 필요", profile: "다른 프로필", vault_locked: "보관함 잠김", field_missing: "필드 준비 필요" };
-export interface ProfileSettings { active_profile: string; rules: { application: string; profile: string }[] }
+export interface ProfileSettings { active_profile: string; rules: { application: string; profile: string }[]; key_input_apps: string[] }
 export interface ProductivityState { settings: ProfileSettings; effective_profile: string; application: string; readiness: Record<string, string>; shortcut_error?: string | null }
 export interface QuickContext { token: number; snippet_id: string | null; application: string; profile: string }
-const defaultSettings: ProfileSettings = { active_profile: "work", rules: [] };
+const defaultSettings: ProfileSettings = { active_profile: "work", rules: [], key_input_apps: [] };
 export async function productivityState(): Promise<ProductivityState> {
   if (desktop) return invoke("get_productivity_state");
-  const settings = JSON.parse(localStorage.getItem("challa-preview-profiles") ?? "null") ?? defaultSettings;
+  const settings: ProfileSettings = { ...defaultSettings, ...JSON.parse(localStorage.getItem("challa-preview-profiles") ?? "null") };
   return { settings, effective_profile: settings.active_profile, application: "브라우저 미리보기", readiness: {} };
 }
 export async function saveProfiles(settings: ProfileSettings) {
   if (desktop) return invoke("save_profiles", { settings });
   if (!settings.rules.every((r, i) => /^[^\\/:*?]+\.exe$/i.test(r.application) && settings.rules.findIndex(s => s.application.toLowerCase() === r.application.toLowerCase()) === i)) throw new Error("중복 없이 앱 실행 파일 이름을 입력해 주세요");
+  if (!settings.key_input_apps.every((app, i) => /^[^\\/:*?]+\.exe$/i.test(app) && settings.key_input_apps.findIndex(other => other.toLowerCase() === app.toLowerCase()) === i)) throw new Error("키 입력으로 치환할 앱의 실행 파일 이름을 중복 없이 입력해 주세요");
   localStorage.setItem("challa-preview-profiles", JSON.stringify(settings));
 }
 function fires(mode: Trigger, last: string | undefined) {
