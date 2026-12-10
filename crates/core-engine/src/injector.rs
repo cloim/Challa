@@ -104,10 +104,18 @@ mod windows_impl {
         }
         Ok(())
     }
-    fn unicode_packet(packet: &mut Vec<INPUT>, text: &str) {
+    fn unicode_packet(packet: &mut Vec<INPUT>, text: &str, line_break_keys: bool) {
         let normalized = Zeroizing::new(text.replace("\r\n", "\r").replace('\n', "\r"));
         for unit in normalized.encode_utf16() {
-            // Keep line breaks and tabs as text, without sending navigation or submit keys.
+            // Browsers, Electron and WinUI ignore a Unicode CR packet. Shift+Enter
+            // inserts a line break there without submitting chat or prompt input.
+            if line_break_keys && unit == 13 {
+                packet.push(key_input(VK_LSHIFT, 0, KEYBD_EVENT_FLAGS(0), INPUT_TAG));
+                key_pair(packet, VK_RETURN);
+                packet.push(key_input(VK_LSHIFT, 0, KEYEVENTF_KEYUP, INPUT_TAG));
+                continue;
+            }
+            // Vault values keep line breaks and tabs as text, without navigation or submit keys.
             packet.push(key_input(
                 VIRTUAL_KEY(0),
                 unit,
@@ -126,6 +134,7 @@ mod windows_impl {
         text: &str,
         erase: usize,
         modifiers: &[VIRTUAL_KEY],
+        line_break_keys: bool,
     ) -> Vec<INPUT> {
         let mut packet = Vec::with_capacity(erase * 2 + text.len() * 2 + 24);
         // Side-specific modifiers only. Generic VK_SHIFT/VK_CONTROL aliases duplicate state.
@@ -135,7 +144,7 @@ mod windows_impl {
         for _ in 0..erase {
             key_pair(&mut packet, VK_BACK);
         }
-        unicode_packet(&mut packet, text);
+        unicode_packet(&mut packet, text, line_break_keys);
         for &vk in modifiers {
             packet.push(key_input(vk, 0, KEYBD_EVENT_FLAGS(0), INPUT_TAG));
         }
@@ -453,7 +462,7 @@ mod windows_impl {
         {
             restore_ime(&mut ime);
         } else {
-            let mut packet = replacement_packet(text, erase, modifiers);
+            let mut packet = replacement_packet(text, erase, modifiers, !password && vault.is_none());
             let result = destination.submit(|| send_packet(&packet));
             packet.fill(INPUT::default());
             if ime.as_ref().is_some_and(|g| g.original.is_some()) && result.is_ok() {
@@ -533,7 +542,7 @@ mod windows_impl {
         }
         #[test]
         fn password_packet_uses_unicode_without_a_paste_shortcut() {
-            let packet = replacement_packet("synthetic", 4, &[VK_LSHIFT]);
+            let packet = replacement_packet("synthetic", 4, &[VK_LSHIFT], false);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_BACK).count(), 8);
             assert!(!keys.iter().any(|k| k.wVk == VK_LCONTROL));
@@ -545,8 +554,37 @@ mod windows_impl {
             );
         }
         #[test]
-        fn unicode_newlines_and_tabs_are_text_and_surrogates_are_pairs() {
-            let packet = replacement_packet("한\n\t😀", 6, &[VK_LSHIFT]);
+        fn plain_text_line_breaks_are_shift_enter_without_a_bare_submit_key() {
+            let packet = replacement_packet("a\r\nb\nc", 2, &[VK_RSHIFT], true);
+            let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
+            assert_eq!(keys.iter().filter(|k| k.wVk == VK_RETURN).count(), 4);
+            let mut shift = false;
+            for key in &keys {
+                if key.wVk == VK_LSHIFT {
+                    shift = !key.dwFlags.contains(KEYEVENTF_KEYUP);
+                }
+                if key.wVk == VK_RETURN {
+                    assert!(shift, "Enter must be sent while Shift is held");
+                }
+                assert!(
+                    !(key.dwFlags.contains(KEYEVENTF_UNICODE) && key.wScan == 13),
+                    "Unicode CR is ignored by browser and Electron inputs"
+                );
+            }
+            assert!(!shift);
+            assert_eq!(
+                keys.iter()
+                    .filter(|k| k.dwFlags.contains(KEYEVENTF_UNICODE))
+                    .count(),
+                6
+            );
+            // The held physical modifier is released first and restored last.
+            assert_eq!(keys.first().unwrap().wVk, VK_RSHIFT);
+            assert_eq!(keys.last().unwrap().wVk, VK_RSHIFT);
+        }
+        #[test]
+        fn vault_newlines_and_tabs_are_text_and_surrogates_are_pairs() {
+            let packet = replacement_packet("한\n\t😀", 6, &[VK_LSHIFT], false);
             let keys: Vec<_> = packet.iter().map(|i| unsafe { i.Anonymous.ki }).collect();
             assert_eq!(keys.iter().filter(|k| k.wVk == VK_BACK).count(), 12);
             assert!(keys
