@@ -342,6 +342,8 @@ mod windows_impl {
             }
         }
     }
+    const KOREAN_INPUT_SETTLE: Duration = Duration::from_millis(24);
+    const KOREAN_COMMIT_SETTLE: Duration = Duration::from_millis(32);
     fn korean_input(
         expected: &str,
         target: (usize, usize),
@@ -358,9 +360,18 @@ mod windows_impl {
             if ime.is_invalid() {
                 bail!("Korean input mode could not be verified");
             }
-            let guard = KoreanInput::begin(WindowIme(ime), expected)?;
+            let control = WindowIme(ime);
+            if control.mode()? & IME_CMODE_NATIVE.0 != 0 {
+                // WM_IME_CONTROL is a sent message and overtakes queued input. If the
+                // last physical key is still queued, it would be typed in alphanumeric
+                // mode and the rendered erase count would leave the keyword prefix.
+                std::thread::sleep(KOREAN_INPUT_SETTLE);
+            }
+            let guard = KoreanInput::begin(control, expected)?;
             if guard.original.is_some() {
-                std::thread::sleep(Duration::from_millis(8));
+                // TSF apps end the composition in a later edit session. A Backspace
+                // that arrives first deletes one jamo instead of the committed syllable.
+                std::thread::sleep(KOREAN_COMMIT_SETTLE);
             }
             Ok(Some(guard))
         }
