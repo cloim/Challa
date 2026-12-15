@@ -50,8 +50,12 @@ fn main() -> anyhow::Result<()> {
         ":long",
         "안전한 긴 문장입니다.\n".repeat(30),
     ));
+    // --remote mirrors the "원격 입력" setting; untagged synthetic input then stands in for a remote host.
+    let profiles = Arc::new(challa_core::profiles::ProfileContext::default());
+    profiles.set_remote_input(args.iter().any(|arg| arg == "--remote"));
     let mut hook = KeyboardHook::new()
         .with_matcher(Arc::new(Mutex::new(matcher)))
+        .with_profiles(profiles)
         .start()?;
     if args.iter().any(|arg| arg == "--paused") {
         hook.set_paused(true);

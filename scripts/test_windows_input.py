@@ -20,7 +20,7 @@ import win32process
 
 ROOT = Path(__file__).resolve().parents[1]
 if "--all" in sys.argv:
-    for arguments in ([], ["--notepad"], ["--unicode-path"]):
+    for arguments in ([], ["--notepad"], ["--unicode-path"], ["--remote"], ["--remote-off"]):
         completed = subprocess.run([sys.executable, __file__, *arguments], cwd=ROOT, stdin=subprocess.DEVNULL)
         if completed.returncode:
             sys.exit(completed.returncode)
@@ -28,9 +28,12 @@ if "--all" in sys.argv:
 NOTEPAD = "--notepad" in sys.argv
 BASELINE = "--baseline" in sys.argv
 UNICODE_PATH = "--unicode-path" in sys.argv or "--clipboard-path" in sys.argv
-OUT = ROOT / "docs" / "native-input" / (("notepad" if NOTEPAD else "unicode" if UNICODE_PATH else "edit") + ("-baseline" if BASELINE else ""))
+# Remote desktop hosts inject untagged keys and soft-keyboard text as KEYEVENTF_UNICODE.
+REMOTE = "--remote" in sys.argv
+REMOTE_OFF = "--remote-off" in sys.argv
+OUT = ROOT / "docs" / "native-input" / (("notepad" if NOTEPAD else "unicode" if UNICODE_PATH else "remote-off" if REMOTE_OFF else "remote" if REMOTE else "edit") + ("-baseline" if BASELINE else ""))
 OUT.mkdir(parents=True, exist_ok=True)
-TAG = 0x43485453
+TAG = 0 if REMOTE or REMOTE_OFF else 0x43485453
 user = c.WinDLL("user32", use_last_error=True)
 class KEYBDINPUT(c.Structure):
     _fields_ = [("vk", w.WORD), ("scan", w.WORD), ("flags", w.DWORD), ("time", w.DWORD), ("extra", c.c_size_t)]
@@ -86,6 +89,14 @@ def events(text):
         result.extend(key(code, True) for code in reversed(held))
     return result
 
+def unicode_events(text):
+    result = []
+    data = text.encode("utf-16-le")
+    for index in range(0, len(data), 2):
+        code = int.from_bytes(data[index:index + 2], "little")
+        result.extend([INPUT(1, DATA(ki=KEYBDINPUT(0, code, 4, 0, TAG))), INPUT(1, DATA(ki=KEYBDINPUT(0, code, 6, 0, TAG)))])
+    return result
+
 def send(items):
     array = (INPUT * len(items))(*items)
     sent = user.SendInput(len(items), array, c.sizeof(INPUT))
@@ -136,7 +147,7 @@ def restore_original_clipboard(owner, formats):
         cb.CloseClipboard()
 
 results = []
-def check(name, edit, typed, expected, burst=False, prefix=""):
+def check(name, edit, typed, expected, burst=False, prefix="", make=events):
     assert gui.GetForegroundWindow() == window, f"Foreground changed before {name}; input test stopped"
     info = GUIINFO(); info.cbSize = c.sizeof(info)
     user.GetGUIThreadInfo(win32process.GetWindowThreadProcessId(window)[0], c.byref(info))
@@ -148,11 +159,11 @@ def check(name, edit, typed, expected, burst=False, prefix=""):
     assert value(edit) == prefix.replace("\r\n", "\n"), f"Could not reset the owned test document before {name}"
     started = time.perf_counter()
     if burst and BASELINE:
-        send(events(typed))
+        send(make(typed))
     else:
         for char in typed:
             assert gui.GetForegroundWindow() == window, f"Foreground changed during {name}; input test stopped"
-            send(events(char))
+            send(make(char))
             # 67 characters/s stresses the gate with physical inter-key time.
             # --baseline separately records zero-time synthetic delivery with
             # Challa paused, without attributing target-side delivery to the engine.
@@ -275,6 +286,8 @@ try:
     command = [str(ROOT / "target/debug/examples/hook_probe.exe"), str(ready), str(stop)]
     if BASELINE:
         command.append("--paused")
+    if REMOTE:
+        command.append("--remote")
     probe = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT)
     deadline = time.perf_counter() + 10
     while not ready.exists() and time.perf_counter() < deadline:
@@ -286,6 +299,18 @@ try:
             check(f"paused_engine_raw_burst_{index}", edit, ":challa :emoji", ":challa :emoji", True)
         sys.exit(0)
     intro = "Challa: Rust & Tauri v2 기반 고보안 텍스트 익스팬더"
+    if REMOTE_OFF:
+        check("remote_keys_ignored_when_disabled", edit, ":challa", ":challa")
+        check("remote_unicode_ignored_when_disabled", edit, ":sig ", ":sig ", make=unicode_events)
+        sys.exit(0)
+    if REMOTE:
+        check("remote_keys_immediate", edit, ":challa", intro)
+        check("remote_keys_space_trigger", edit, ":sig ", "감사합니다.\nChalla 드림")
+        check("remote_unicode_immediate", edit, ":challa", intro, make=unicode_events)
+        check("remote_unicode_space_trigger_after_korean", edit, "안녕 :sig ", "안녕 감사합니다.\nChalla 드림", make=unicode_events)
+        check("remote_unicode_burst_with_tail", edit, ":challaXYZ", intro + "XYZ", True, make=unicode_events)
+        check("remote_unicode_ordinary_typing", edit, "모바일 입력 :chal", "모바일 입력 :chal", True, make=unicode_events)
+        sys.exit(0)
     check("immediate", edit, ":challa", intro)
     check("after_korean_emoji_and_newline", edit, ":challa", "앞선 한글 😀\n다음 문장 " + intro, True, prefix="앞선 한글 😀\r\n다음 문장 ")
     check("burst_with_tail", edit, ":challaXYZ", intro + "XYZ", True)
