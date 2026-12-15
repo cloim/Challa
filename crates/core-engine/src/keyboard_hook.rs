@@ -347,10 +347,15 @@ mod windows_impl {
             }
             let mut keys = pending.keys;
             if failed {
-                let vk = unsafe { pending.trigger.Anonymous.ki.wVk };
+                // SAFETY: the trigger is built by key_input, which fills the keyboard member.
+                let trigger = unsafe { pending.trigger.Anonymous.ki };
+                // A remote Unicode trigger is stored as a KEYEVENTF_UNICODE packet.
+                let unicode = trigger.dwFlags.contains(KEYEVENTF_UNICODE);
+                let vk = if unicode { VK_PACKET } else { trigger.wVk };
                 self.suppressed_up[vk.0 as usize] = false;
                 if pending.trigger_released {
-                    keys.insert(0, key_input(vk, 0, KEYEVENTF_KEYUP, INPUT_TAG));
+                    let scan = if unicode { trigger.wScan } else { 0 };
+                    keys.insert(0, key_input(vk, scan, KEYEVENTF_KEYUP, INPUT_TAG));
                 }
                 keys.insert(0, pending.trigger);
             }
@@ -501,52 +506,63 @@ mod windows_impl {
                 self.clear();
                 return false;
             }
-            // Track physical two-set keys in Korean mode. The worker commits the
-            // composition and renders the delivered prefix before erase accounting.
-            let layout = unsafe {
-                GetKeyboardLayout(GetWindowThreadProcessId(HWND(target.0 as *mut _), None))
-            };
-            let korean_layout = (layout.0 as usize & 0x3ff) == 0x12;
-            let focus = HWND(target.1 as *mut _);
-            unsafe {
-                let imc = ImmGetContext(focus);
-                if !imc.0.is_null() {
-                    let composing = ImmGetCompositionStringW(imc, GCS_COMPSTR, None, 0) > 0;
-                    let native = ImmGetOpenStatus(imc).as_bool();
-                    let _ = ImmReleaseContext(focus, imc);
-                    if !korean_layout && (composing || native) {
-                        self.clear();
-                        return false;
+            let ch = if vk == VK_PACKET {
+                // Remote soft keyboards send text as one UTF-16 unit per event, outside the IME.
+                // A surrogate half cannot be matched or erased as one character.
+                let Some(ch) = char::from_u32(key.scanCode) else {
+                    self.clear();
+                    return false;
+                };
+                ch
+            } else {
+                // Track physical two-set keys in Korean mode. The worker commits the
+                // composition and renders the delivered prefix before erase accounting.
+                let layout = unsafe {
+                    GetKeyboardLayout(GetWindowThreadProcessId(HWND(target.0 as *mut _), None))
+                };
+                let korean_layout = (layout.0 as usize & 0x3ff) == 0x12;
+                let focus = HWND(target.1 as *mut _);
+                unsafe {
+                    let imc = ImmGetContext(focus);
+                    if !imc.0.is_null() {
+                        let composing = ImmGetCompositionStringW(imc, GCS_COMPSTR, None, 0) > 0;
+                        let native = ImmGetOpenStatus(imc).as_bool();
+                        let _ = ImmReleaseContext(focus, imc);
+                        if !korean_layout && (composing || native) {
+                            self.clear();
+                            return false;
+                        }
                     }
                 }
-            }
-            let layout = unsafe {
-                GetKeyboardLayout(GetWindowThreadProcessId(HWND(target.0 as *mut _), None))
-            };
-            let mut out = [0u16; 8];
-            let count = unsafe {
-                ToUnicodeEx(
-                    key.vkCode,
-                    key.scanCode,
-                    &self.keyboard,
-                    &mut out,
-                    4,
-                    Some(layout),
-                )
-            };
-            if count <= 0 {
-                if count < 0 {
-                    self.clear();
+                let layout = unsafe {
+                    GetKeyboardLayout(GetWindowThreadProcessId(HWND(target.0 as *mut _), None))
+                };
+                let mut out = [0u16; 8];
+                let count = unsafe {
+                    ToUnicodeEx(
+                        key.vkCode,
+                        key.scanCode,
+                        &self.keyboard,
+                        &mut out,
+                        4,
+                        Some(layout),
+                    )
+                };
+                if count <= 0 {
+                    if count < 0 {
+                        self.clear();
+                    }
+                    return false;
                 }
-                return false;
-            }
-            let chars = String::from_utf16_lossy(&out[..(count as usize).min(out.len())]);
-            // Suppression/erase accounting is exact only for a single output character.
-            if chars.chars().count() != 1 {
-                self.clear();
-                return false;
-            }
-            let ch = chars.chars().next().unwrap();
+                let chars = String::from_utf16_lossy(&out[..(count as usize).min(out.len())]);
+                // Suppression/erase accounting is exact only for a single output character.
+                let mut chars = chars.chars();
+                let (Some(ch), None) = (chars.next(), chars.next()) else {
+                    self.clear();
+                    return false;
+                };
+                ch
+            };
             let ch = if ch == '\r' { '\n' } else { ch };
             if ch.is_control() && ch != '\n' && ch != '\t' {
                 self.clear();
@@ -704,7 +720,20 @@ mod windows_impl {
                     || (protected && !MODIFIERS.contains(&VIRTUAL_KEY(key.vkCode as u16)));
             }
             let replay = take_marker(&ctx.replay_markers.key, key);
-            if injected && !replay && !(cfg!(debug_assertions) && key.dwExtraInfo == TEST_TAG) {
+            // Remote desktop hosts inject the remote keyboard. Lower-integrity injectors stay excluded.
+            // Injected keys never count as physical, so vault snippets still need a local keyboard.
+            let remote = injected
+                && !key.flags.contains(LLKHF_LOWER_IL_INJECTED)
+                && ctx
+                    .hook
+                    .profiles
+                    .as_ref()
+                    .is_some_and(|profiles| profiles.allows_remote_input());
+            if injected
+                && !replay
+                && !remote
+                && !(cfg!(debug_assertions) && key.dwExtraInfo == TEST_TAG)
+            {
                 // Other expanders, accessibility tools and paste operations invalidate our prefix.
                 ctx.clear();
                 return false;

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::RwLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -14,6 +14,8 @@ pub struct ProfileSettings {
     pub rules: Vec<AppRule>,
     /// Apps that receive snippets as key input instead of a clipboard paste.
     pub key_input_apps: Vec<String>,
+    /// Accept keys injected by remote desktop hosts such as Parsec. Vault snippets stay physical-only.
+    pub remote_input: bool,
 }
 impl Default for ProfileSettings {
     fn default() -> Self {
@@ -21,6 +23,7 @@ impl Default for ProfileSettings {
             active_profile: "work".into(),
             rules: Vec::new(),
             key_input_apps: Vec::new(),
+            remote_input: false,
         }
     }
 }
@@ -67,8 +70,15 @@ pub struct ProfileContext {
     active: AtomicU8,
     pid: AtomicU32,
     key_input_apps: RwLock<Vec<String>>,
+    remote_input: AtomicBool,
 }
 impl ProfileContext {
+    pub fn set_remote_input(&self, enabled: bool) {
+        self.remote_input.store(enabled, Ordering::Release);
+    }
+    pub fn allows_remote_input(&self) -> bool {
+        self.remote_input.load(Ordering::Acquire)
+    }
     pub fn set_key_input_apps(&self, applications: &[String]) {
         if let Ok(mut apps) = self.key_input_apps.write() {
             *apps = applications
@@ -129,6 +139,7 @@ mod tests {
                 profile: "personal".into(),
             }],
             key_input_apps: vec!["Terminal.exe".into()],
+            remote_input: true,
         };
         assert_eq!(settings.effective("MAIL.EXE"), "personal");
         assert_eq!(settings.effective("editor.exe"), "work");
@@ -145,6 +156,12 @@ mod tests {
         context.set_key_input_apps(&settings.key_input_apps);
         assert!(context.uses_key_input("terminal.exe"));
         assert!(!context.uses_key_input("chrome.exe"));
+        assert!(!context.allows_remote_input());
+        context.set_remote_input(settings.remote_input);
+        assert!(context.allows_remote_input());
+        let legacy: ProfileSettings =
+            serde_json::from_str(r#"{"active_profile":"work","rules":[]}"#).unwrap();
+        assert!(!legacy.remote_input);
         context.set_target(10, "work");
         assert_eq!(context.for_process(10), "work");
         assert_eq!(context.for_process(11), "common");

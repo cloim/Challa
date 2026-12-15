@@ -5,7 +5,7 @@ import { SelectControl } from "./SelectControl";
 import { profileLabels, saveProfiles, type ProfileSettings as Settings } from "../productivity";
 
 export function ProfileSettings({ settings, recentApplication, onClose, onSaved }: { settings: Settings; recentApplication?: string; onClose: () => void; onSaved: () => void }) {
-  const [draft, setDraft] = useState<Settings>({ ...structuredClone(settings), key_input_apps: [...(settings.key_input_apps ?? [])] });
+  const [draft, setDraft] = useState<Settings>({ ...structuredClone(settings), key_input_apps: [...(settings.key_input_apps ?? [])], remote_input: settings.remote_input ?? false });
   const keyApps = draft.key_input_apps;
   const setKeyApps = (key_input_apps: string[]) => setDraft({ ...draft, key_input_apps });
   const recent = recentApplication?.toLowerCase().endsWith(".exe") && !keyApps.some(app => app.toLowerCase() === recentApplication.toLowerCase()) ? recentApplication : "";
@@ -39,6 +39,8 @@ export function ProfileSettings({ settings, recentApplication, onClose, onSaved 
         <button className="icon-button h-10 w-10 text-rose-300" disabled={saving} aria-label={`키 입력 앱 삭제 ${i + 1}`} onClick={() => setKeyApps(keyApps.filter((_, n) => n !== i))}><Trash2 size={14} /></button>
       </div>)}
       <p className="leading-6 text-muted">비밀번호 입력창과 보관함 값은 앱과 관계없이 클립보드를 쓰지 않아요</p>
+      <h3>원격 입력</h3>
+      <label className="flex cursor-pointer items-start gap-3"><input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-[#abeacd]" checked={draft.remote_input} disabled={saving} onChange={e => setDraft({ ...draft, remote_input: e.target.checked })} /><span className="leading-6">Parsec, Chrome 원격 데스크톱처럼 원격 앱이 보낸 키 입력도 단축어로 인식<br /><span className="text-muted">다른 앱이 합성한 키 입력에 단축어가 들어 있으면 함께 치환돼요. 보관함 단축어는 이 PC의 키보드로만 실행해요</span></span></label>
       {error &&<p role="alert" className="text-rose-300">{error}</p>}
     </div>
   </Modal>;

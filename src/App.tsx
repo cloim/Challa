@@ -24,7 +24,7 @@ function IconButton({ label, children, onClick, disabled = false }: { label: str
 const bodyOf = (snippet: Snippet) => "PlainText" in snippet.content ? snippet.content.PlainText : `Bitwarden | ${fieldLabel(snippet.content.BitwardenRef.field)}`;
 
 export function App() {
-  const [product, setProduct] = useState<ProductivityState>({ settings: { active_profile: "work", rules: [], key_input_apps: [] }, effective_profile: "work", application: "", readiness: {} });
+  const [product, setProduct] = useState<ProductivityState>({ settings: { active_profile: "work", rules: [], key_input_apps: [], remote_input: false }, effective_profile: "work", application: "", readiness: {} });
   const [profilesOpen, setProfilesOpen] = useState(false);
   const [templateOpen, setTemplateOpen] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);

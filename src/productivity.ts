@@ -3,10 +3,10 @@ import { desktop, type Snippet, type Trigger } from "./api";
 
 export const profileLabels: Record<string, string> = { common: "공통", work: "업무", personal: "개인" };
 export const readinessLabels: Record<string, string> = { ready: "사용 가능", template: "빈칸 입력", disabled: "사용 중지", paused: "엔진 일시 정지", engine_error: "엔진 확인 필요", profile: "다른 프로필", vault_locked: "보관함 잠김", field_missing: "필드 준비 필요" };
-export interface ProfileSettings { active_profile: string; rules: { application: string; profile: string }[]; key_input_apps: string[] }
+export interface ProfileSettings { active_profile: string; rules: { application: string; profile: string }[]; key_input_apps: string[]; remote_input: boolean }
 export interface ProductivityState { settings: ProfileSettings; effective_profile: string; application: string; readiness: Record<string, string>; shortcut_error?: string | null }
 export interface QuickContext { token: number; snippet_id: string | null; application: string; profile: string }
-const defaultSettings: ProfileSettings = { active_profile: "work", rules: [], key_input_apps: [] };
+const defaultSettings: ProfileSettings = { active_profile: "work", rules: [], key_input_apps: [], remote_input: false };
 export async function productivityState(): Promise<ProductivityState> {
   if (desktop) return invoke("get_productivity_state");
   const settings: ProfileSettings = { ...defaultSettings, ...JSON.parse(localStorage.getItem("challa-preview-profiles") ?? "null") };

@@ -364,6 +364,7 @@ pub async fn save_profiles(app: tauri::AppHandle, settings: ProfileSettings) -> 
             &settings,
         )?;
         state.profiles.set_key_input_apps(&settings.key_input_apps);
+        state.profiles.set_remote_input(settings.remote_input);
         *state.settings.lock().map_err(|e| e.to_string())? = settings;
         state.profiles.set_target(0, "common");
         Ok::<_, String>(())

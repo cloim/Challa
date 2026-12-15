@@ -79,6 +79,13 @@ mod windows_impl {
         mut flags: KEYBD_EVENT_FLAGS,
         tag: usize,
     ) -> INPUT {
+        // A hook sees injected Unicode as VK_PACKET with the UTF-16 unit as its scan code.
+        let vk = if vk == VK_PACKET {
+            flags |= KEYEVENTF_UNICODE;
+            VIRTUAL_KEY(0)
+        } else {
+            vk
+        };
         // Match Beeftext/XMiLib: IME key processing also needs real scan codes.
         // A zero scan code can collapse repeated Backspace/letter events in TSF.
         let scan = if scan == 0 && vk.0 != 0 {
@@ -775,6 +782,15 @@ mod windows_impl {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn a_hooked_unicode_packet_replays_as_the_same_character() {
+            let input = key_input(VK_PACKET, 0xAC00, KEYEVENTF_KEYUP, REPLAY_TAG);
+            // SAFETY: key_input always builds the keyboard member of INPUT.
+            let key = unsafe { input.Anonymous.ki };
+            assert_eq!(key.wVk, VIRTUAL_KEY(0));
+            assert_eq!(key.wScan, 0xAC00);
+            assert_eq!(key.dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
+        }
         #[derive(Clone)]
         struct FakeIme {
             mode: std::rc::Rc<std::cell::Cell<u32>>,
