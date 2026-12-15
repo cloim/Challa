@@ -1,18 +1,23 @@
-// Run after UI changes with a local Vite server: node scripts/test_ui.mjs [url]
+// Run after UI changes: node scripts/test_ui.mjs [local-vite-url]
+// Starts and closes its own disposable Vite server on an ephemeral port when no URL is passed.
 // Uses an isolated browser context and preview data, never desktop snippets.
+import { createServer } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 const directory = new URL("../docs/ui-tests/", import.meta.url);
 await mkdir(directory, { recursive: true });
-const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+const server = process.argv[2] ? null : await createServer({ server: { host: "127.0.0.1", port: 4186, strictPort: false, watch: null } });
+let browser;
 const errors = [];
-page.on("pageerror", error => errors.push(error.message));
-page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
 const results = [];
-const url = process.argv[2] || "http://127.0.0.1:4179";
 try {
+  if (server) await server.listen();
+  const url = process.argv[2] || `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  page.on("pageerror", error => errors.push(error.message));
+  page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
   await page.goto(url);
   await page.getByRole("gridcell").filter({ hasText: "서명 템플릿" }).click();
   const editDialog = page.getByRole("dialog", { name: "스니펫 편집" });
@@ -110,5 +115,7 @@ try {
   console.log(JSON.stringify({ passed: true, scenarios: results, errors }, null, 2));
 } finally {
   await writeFile(new URL("results.json", directory), JSON.stringify({ scenarios: results, errors }, null, 2));
-  await browser.close();
+  await browser?.close();
+  server?.httpServer?.closeAllConnections?.();
+  await server?.close();
 }

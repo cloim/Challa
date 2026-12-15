@@ -1,19 +1,24 @@
-// After engine recovery or vault lifecycle UI changes, build and serve the UI:
-// pnpm build, then pnpm preview --host 127.0.0.1 --port 4188
-// node scripts/test_engine_recovery.mjs http://127.0.0.1:4188
+// After engine recovery or vault lifecycle UI changes: node scripts/test_engine_recovery.mjs [local-vite-url]
+// Starts and closes its own disposable Vite server on an ephemeral port when no URL is passed.
 // Isolated mock IPC only. Exit 0 confirms recovery feedback and vault refresh.
 // Results: docs/engine-recovery-ui/results.json. Fix failures before packaging.
+import { createServer } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 
 const directory = new URL("../docs/engine-recovery-ui/", import.meta.url);
 await mkdir(directory, { recursive: true });
-const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+const server = process.argv[2] ? null : await createServer({ server: { host: "127.0.0.1", port: 4188, strictPort: false, watch: null } });
+let browser;
 const errors = [];
-page.on("pageerror", error => errors.push(error.message));
-await page.addInitScript(() => {
+try {
+  if (server) await server.listen();
+  const url = process.argv[2] ?? `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(() => {
   const fixture = window.recoveryFixture = {
     engine: { active: true, paused: false, vault: "Locked", error: null },
     vault: { status: "Locked", cli_available: true, cached_fields: 0 },
@@ -47,8 +52,7 @@ await page.addInitScript(() => {
     },
   };
 });
-try {
-  await page.goto(process.argv[2] ?? "http://127.0.0.1:4188");
+  await page.goto(url);
   const recover = page.getByRole("button", { name: "엔진 복구", exact: true });
   await recover.waitFor();
   await recover.click();
@@ -86,5 +90,7 @@ try {
   await writeFile(new URL("results.json", directory), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
 } finally {
-  await browser.close();
+  await browser?.close();
+  server?.httpServer?.closeAllConnections?.();
+  await server?.close();
 }

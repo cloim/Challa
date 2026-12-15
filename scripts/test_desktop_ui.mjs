@@ -1,18 +1,22 @@
-// After desktop UI changes, with pnpm preview on an isolated local port:
-// node scripts/test_desktop_ui.mjs http://127.0.0.1:4179
+// After desktop UI changes: node scripts/test_desktop_ui.mjs [local-vite-url]
+// Starts and closes its own disposable Vite server on an ephemeral port when no URL is passed.
 // Headless, preview data only. Does not connect to the desktop app or Windows settings.
+import { createServer } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 const directory = new URL("../docs/desktop-ui/", import.meta.url);
 await mkdir(directory, { recursive: true });
-const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+const server = process.argv[2] ? null : await createServer({ server: { host: "127.0.0.1", port: 4185, strictPort: false, watch: null } });
+let browser;
 const errors = [], passed = [];
-page.on("pageerror", error => errors.push(error.message));
-const url = process.argv[2] ?? "http://127.0.0.1:4179";
-const screenshot = name => page.screenshot({ path: new URL(`${name}.png`, directory).pathname.replace(/^\/(\w:)/, "$1") });
 try {
+  if (server) await server.listen();
+  const url = process.argv[2] ?? `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.on("pageerror", error => errors.push(error.message));
+  const screenshot = name => page.screenshot({ path: new URL(`${name}.png`, directory).pathname.replace(/^\/(\w:)/, "$1") });
   await page.goto(url);
   await page.getByRole("gridcell").filter({ hasText: "서명 템플릿" }).waitFor();
   assert.equal(await page.getByRole("button", { name: "사용 안내", exact: true }).count(), 0);
@@ -61,4 +65,8 @@ try {
   const result = { passed: true, scenarios: passed, contrast, measurements, errors };
   await writeFile(new URL("results.json", directory), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
-} finally { await browser.close(); }
+} finally {
+  await browser?.close();
+  server?.httpServer?.closeAllConnections?.();
+  await server?.close();
+}

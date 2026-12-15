@@ -1,15 +1,21 @@
 // Run after Bitwarden UI changes: node scripts/test_bitwarden_ui.mjs [local-vite-url]
+// Starts and closes its own disposable Vite server on an ephemeral port when no URL is passed.
 // Isolated IPC fixtures only. No network authentication or real vault data.
+import { createServer } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 const directory = new URL("../docs/bitwarden-ui/", import.meta.url);
 await mkdir(directory, { recursive: true });
-const browser = await chromium.launch({ headless: true });
+const server = process.argv[2] ? null : await createServer({ server: { host: "127.0.0.1", port: 4187, strictPort: false, watch: null } });
+let browser;
 const errors = [], passed = [];
-const url = process.argv[2] ?? "http://127.0.0.1:4179";
-const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
-await context.addInitScript(() => {
+try {
+  if (server) await server.listen();
+  const url = process.argv[2] ?? `http://127.0.0.1:${server.httpServer.address().port}`;
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+  await context.addInitScript(() => {
   window.isTauri = true;
   const item = { id: "00000000-0000-4000-8000-000000000001", name: "테스트 계정", username: "fixture@example.com", fields: ["Username", "Password", "Totp", "Notes", { Custom: "apiKey" }] };
   window.bwFixture = { status: "Unauthenticated", failLogin: true, failUnlock: true, failSync: false, snippets: [], calls: [] };
@@ -39,11 +45,10 @@ await context.addInitScript(() => {
       default: throw new Error(`unexpected command: ${command}`);
     }
   } };
-});
-const page = await context.newPage();
-page.on("pageerror", e => errors.push(e.message));
-const shot = async name => page.screenshot({ path: new URL(`${name}.png`, directory).pathname.replace(/^\/(\w:)/, "$1") });
-try {
+  });
+  const page = await context.newPage();
+  page.on("pageerror", e => errors.push(e.message));
+  const shot = async name => page.screenshot({ path: new URL(`${name}.png`, directory).pathname.replace(/^\/(\w:)/, "$1") });
   await page.goto(`${url}/#/vault`);
   await page.getByLabel("Client ID", { exact: true }).fill("user.fixture");
   await page.getByLabel("Client Secret", { exact: true }).fill("fixture-input");
@@ -136,4 +141,8 @@ try {
   const result = { passed: true, scenarios: passed, errors };
   await writeFile(new URL("results.json", directory), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result));
-} finally { await browser.close(); }
+} finally {
+  await browser?.close();
+  server?.httpServer?.closeAllConnections?.();
+  await server?.close();
+}
