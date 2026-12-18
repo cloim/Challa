@@ -1,13 +1,25 @@
 import { useEffect, useState } from "react";
 import { Minimize2 } from "lucide-react";
 import { desktopSettings, hideToTray, saveDesktopSettings, type DesktopStatus } from "../desktop";
+import { productivityState, saveProfiles } from "../productivity";
 
 export function DesktopSettings() {
   const [settings, setSettings] = useState<DesktopStatus | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  useEffect(() => { void desktopSettings().then(setSettings).catch(e => setError(String(e))); }, []);
+  const [remoteInput, setRemoteInput] = useState<boolean | null>(null);
+  useEffect(() => {
+    void desktopSettings().then(setSettings).catch(e => setError(String(e)));
+    void productivityState().then(state => setRemoteInput(state.settings.remote_input ?? false)).catch(e => setError(String(e)));
+  }, []);
+  const changeRemoteInput = async (value: boolean) => {
+    setSaving(true); setSaved(false); setError("");
+    // The option is stored with the profile settings. Read them fresh so profile edits are kept.
+    try { const { settings: current } = await productivityState(); await saveProfiles({ ...current, remote_input: value }); setRemoteInput(value); setSaved(true); }
+    catch (e) { setError(String(e)); }
+    finally { setSaving(false); }
+  };
   const change = async (key: "start_with_windows" | "close_to_tray", value: boolean) => {
     if (!settings) return;
     setSaving(true); setSaved(false); setError("");
@@ -30,6 +42,10 @@ export function DesktopSettings() {
           <div><span className="text-sm font-medium" id={`${key}-label`}>{label}</span>{key === "start_with_windows" && <p className="mt-1 text-xs text-muted">{settings.startup_supported ? "트레이에서 시작" : "Windows 배포용 앱에서 설정"}</p>}</div>
           <button type="button" role="switch" aria-checked={settings[key]} aria-labelledby={`${key}-label`} className={`toggle shrink-0 ${settings[key] ? "on" : ""}`} disabled={disabled || saving} onClick={() => void change(key, !settings[key])}><span /></button>
         </div>)}
+        {remoteInput !== null && <div className="flex min-h-24 items-center justify-between gap-5 px-5 py-5">
+          <div><span className="text-sm font-medium" id="remote_input-label">원격 입력 허용</span><p className="mt-1 text-xs leading-5 text-muted">Parsec, Chrome 원격 데스크톱처럼 원격 앱이 보낸 키 입력도 단축어로 인식<br />다른 앱이 합성한 입력도 함께 인식해요. 보관함 단축어는 이 PC의 키보드로만 실행해요</p></div>
+          <button type="button" role="switch" aria-checked={remoteInput} aria-labelledby="remote_input-label" className={`toggle shrink-0 ${remoteInput ? "on" : ""}`} disabled={saving} onClick={() => void changeRemoteInput(!remoteInput)}><span /></button>
+        </div>}
       </div>}
       {(error || settings?.error) && <p role="alert" className="mt-5 max-w-2xl rounded-lg border border-rose-300/50 bg-rose-300/10 p-4 text-sm text-rose-200">{error || settings?.error}</p>}
       <p role="status" aria-live="polite" className="mt-4 text-xs text-muted">{saving ? "저장 중" : saved ? "설정을 저장했어요" : ""}</p>
