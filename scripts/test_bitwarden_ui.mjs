@@ -41,7 +41,8 @@ try {
       case "sync_vault": if (f.failSync) throw new Error("테스트 동기화 실패"); return info();
       case "add_snippet": f.snippets = [...f.snippets.filter(s => s.id !== args.snippet.id), args.snippet]; return;
       case "remove_snippet": f.snippets = f.snippets.filter(s => s.id !== args.id); return true;
-      case "clear_buffer": case "set_engine_paused": return;
+      case "clear_buffer": case "set_engine_paused": case "set_onboarding_active": return;
+      case "check_startup_readiness": return { checked_at: 1, required_ready: true, overall_ready: true, needs_onboarding: false, resume_step_id: null, launch_setup_requested: false, persistence: { completed: true, last_step_id: null, skipped_optional: [], custom_bw_path: null, last_checked_at: 1, last_results: [] }, items: [] };
       default: throw new Error(`unexpected command: ${command}`);
     }
   } };

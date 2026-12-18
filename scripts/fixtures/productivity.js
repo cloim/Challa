@@ -31,7 +31,8 @@
         case "diagnose_snippet": return [];
         case "save_profiles": f.product.settings = args.settings; f.product.effective_profile = args.settings.active_profile; f.emit("productivity-state", structuredClone(f.product)); return;
         case "set_engine_paused": f.engine.paused = args.paused; f.emit("engine-state", structuredClone(f.engine)); return;
-        case "clear_buffer": return;
+        case "clear_buffer": case "set_onboarding_active": return;
+        case "check_startup_readiness": return { checked_at: 1, required_ready: true, overall_ready: true, needs_onboarding: false, resume_step_id: null, launch_setup_requested: false, persistence: { completed: true, last_step_id: null, skipped_optional: [], custom_bw_path: null, last_checked_at: 1, last_results: [] }, items: [] };
         case "get_vault_status": return { status: "Locked", cli_available: true, cached_fields: 0 };
         default: throw Error(`Unsupported fixture command: ${command}`);
       }

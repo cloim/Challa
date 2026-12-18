@@ -41,6 +41,9 @@ try {
         case "get_vault_status":
         case "inspect_vault": return structuredClone(fixture.vault);
         case "list_vault_items": return [{ id: "fixture-item", name: "복원 확인 항목", username: "fixture", fields: ["Password"] }];
+        case "show_main_window":
+        case "set_onboarding_active": return;
+        case "check_startup_readiness": return { checked_at: 1, required_ready: true, overall_ready: true, needs_onboarding: false, resume_step_id: null, launch_setup_requested: false, persistence: { completed: true, last_step_id: null, skipped_optional: [], custom_bw_path: null, last_checked_at: 1, last_results: [] }, items: [] };
         case "recover_engine":
           fixture.recoveries++;
           return new Promise((resolve, reject) => {
@@ -80,7 +83,9 @@ try {
     measurements.push({ width, recover: bounds });
     await page.screenshot({ path: new URL(`footer-${width}.png`, directory).pathname.replace(/^\/(\w:)/, "$1") });
   }
-  await page.getByRole("button", { name: "보관함 열기", exact: true }).click();
+  if (await page.getByRole("button", { name: "보관함 열기", exact: true }).count()) {
+    await page.getByRole("button", { name: "보관함 열기", exact: true }).click();
+  }
   await page.getByRole("button", { name: "잠금 해제", exact: true }).waitFor();
   await page.evaluate(() => { window.recoveryFixture.vault.status = "Unlocked"; window.recoveryFixture.vault.cached_fields = 1; });
   await page.getByText("복원 확인 항목 (fixture)", { exact: true }).waitFor({ timeout: 7000 });
