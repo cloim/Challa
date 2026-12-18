@@ -83,6 +83,17 @@ pub fn save(path: &Path, snippets: &[Snippet]) -> Result<(), String> {
     save_value(path, snippets)
 }
 
+/// Read-only in-memory Windows DPAPI check. Does not write to disk or store any secret.
+pub fn verify_dpapi_readonly() -> Result<(), String> {
+    const PROBE: &[u8] = b"challa-dpapi-ok";
+    let protected = protect(PROBE, true)?;
+    let restored = zeroize::Zeroizing::new(protect(&protected, false)?);
+    if restored.as_slice() != PROBE {
+        return Err("Windows DPAPI 암복호화 검증이 일치하지 않았어요".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -18,6 +18,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+static HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub struct TrayProfileMenu {
     pub work: tauri::menu::CheckMenuItem<Wry>,
@@ -661,40 +662,7 @@ pub fn setup(app: tauri::AppHandle, receiver: Receiver<EngineEvent>) -> anyhow::
     let tray = setup_tray(&app)
         .map_err(|_| "트레이 아이콘을 만들지 못했어요. 창을 닫으면 앱을 종료합니다".to_owned());
     crate::desktop::set_tray_result(&app, tray);
-    let shortcut_app = app.clone();
-    std::thread::spawn(move || unsafe {
-        use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
-        if RegisterHotKey(
-            None,
-            1,
-            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-            VK_SPACE.0 as u32,
-        )
-        .is_err()
-        {
-            if let Ok(mut error) = shortcut_app.state::<AppState>().shortcut_error.lock() {
-                *error = Some("Ctrl+Alt+Space가 다른 앱에서 사용 중이에요".into());
-            }
-            let _ = shortcut_app.emit(
-                "operation-error",
-                "Ctrl+Alt+Space가 다른 앱에서 사용 중이에요",
-            );
-            return;
-        }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message == WM_HOTKEY {
-                let _ = open(
-                    &shortcut_app,
-                    interactive::current_target(),
-                    None,
-                    String::new(),
-                )
-                .map_err(|e| shortcut_app.emit("operation-error", e));
-            }
-        }
-        let _ = UnregisterHotKey(None, 1);
-    });
+    spawn_hotkey_listener(app.clone());
     let events_app = app.clone();
     std::thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
@@ -784,6 +752,71 @@ pub fn setup(app: tauri::AppHandle, receiver: Receiver<EngineEvent>) -> anyhow::
     });
     Ok(())
 }
+fn spawn_hotkey_listener(shortcut_app: tauri::AppHandle) -> bool {
+    if HOTKEY_REGISTERED.load(Ordering::Acquire) {
+        return true;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        // SAFETY: Registers global Ctrl+Alt+Space hotkey on this dedicated message-loop thread
+        // and unregisters it before exit.
+        unsafe {
+            use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+            if RegisterHotKey(
+                None,
+                1,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_SPACE.0 as u32,
+            )
+            .is_err()
+            {
+                if let Ok(mut error) = shortcut_app.state::<AppState>().shortcut_error.lock() {
+                    *error = Some("Ctrl+Alt+Space가 다른 앱에서 사용 중이에요".into());
+                }
+                let _ = shortcut_app.emit(
+                    "operation-error",
+                    "Ctrl+Alt+Space가 다른 앱에서 사용 중이에요",
+                );
+                let _ = tx.send(false);
+                return;
+            }
+            HOTKEY_REGISTERED.store(true, Ordering::Release);
+            if let Ok(mut error) = shortcut_app.state::<AppState>().shortcut_error.lock() {
+                *error = None;
+            }
+            let _ = tx.send(true);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.message == WM_HOTKEY {
+                    let _ = open(
+                        &shortcut_app,
+                        interactive::current_target(),
+                        None,
+                        String::new(),
+                    )
+                    .map_err(|e| shortcut_app.emit("operation-error", e));
+                }
+            }
+            let _ = UnregisterHotKey(None, 1);
+            HOTKEY_REGISTERED.store(false, Ordering::Release);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tx.send(false);
+        }
+    });
+    rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn retry_quick_hotkey(app: tauri::AppHandle) -> Result<bool, String> {
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || spawn_hotkey_listener(worker))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn setup_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
     use tauri::{
         menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -820,12 +853,24 @@ fn setup_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
     let pause = MenuItem::with_id(app, "pause", "일시 정지 / 재개", true, None::<&str>)?;
     let recover = MenuItem::with_id(app, "recover", "엔진 복구", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "보관함 잠금", true, None::<&str>)?;
+    let environment_check =
+        MenuItem::with_id(app, "environment_check", "환경 점검", true, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
-            &update, &sep1, &show, &sep2, &profile, &pause, &recover, &lock, &sep3, &quit,
+            &update,
+            &sep1,
+            &show,
+            &sep2,
+            &profile,
+            &pause,
+            &recover,
+            &lock,
+            &environment_check,
+            &sep3,
+            &quit,
         ],
     )?;
 
@@ -972,6 +1017,7 @@ fn setup_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
                     });
                 }
                 "lock" => state.bitwarden.lock(),
+                "environment_check" => crate::readiness::open_environment_check(app),
                 "quit" => {
                     crate::desktop::quit(app);
                 }

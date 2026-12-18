@@ -1,5 +1,6 @@
 mod desktop;
 mod productivity;
+mod readiness;
 mod storage;
 use challa_bitwarden::{BitwardenClient, VaultInfo, VaultItemSummary, VaultReference};
 use challa_core::{KeyboardHook, KeyboardHookHandle, Snippet, SnippetMatcher, TriggerMode};
@@ -338,6 +339,12 @@ async fn remove_snippet(state: State<'_, AppState>, id: String) -> Result<bool, 
 }
 
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = readiness::maybe_run_cli_doctor(&args) {
+        std::process::exit(code);
+    }
+    let launch_setup = readiness::has_setup_flag(&args);
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
@@ -353,7 +360,9 @@ pub fn run() {
     };
     if test_directory.is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            if !args.iter().any(|arg| arg == "--background") {
+            if readiness::has_setup_flag(&args) {
+                readiness::open_environment_check(app);
+            } else if !args.iter().any(|arg| arg == "--background") {
                 desktop::show_main(app);
             }
         }));
@@ -372,6 +381,18 @@ pub fn run() {
             desktop::save_desktop_settings,
             desktop::hide_to_tray,
             desktop::show_main_window,
+            desktop::quit_app,
+            readiness::check_startup_readiness,
+            readiness::save_onboarding_progress,
+            readiness::skip_optional_dependency,
+            readiness::set_onboarding_active,
+            readiness::set_custom_bitwarden_path,
+            readiness::install_bitwarden_cli,
+            readiness::open_official_download,
+            readiness::open_config_folder,
+            readiness::pick_bitwarden_cli_path,
+            readiness::request_environment_check,
+            productivity::retry_quick_hotkey,
             productivity::get_productivity_state,
             productivity::save_profiles,
             productivity::diagnose_snippet,
@@ -407,8 +428,12 @@ pub fn run() {
             }
             let storage_path = data_directory.join("snippets.dpapi");
             desktop::setup(app.handle(), &data_directory, test_directory.is_some());
-            let bitwarden = Arc::new(BitwardenClient::with_profile(
+            let readiness_state = readiness::ReadinessState::load(&data_directory, launch_setup);
+            let custom_bw_path = readiness_state.custom_bw_path();
+            app.manage(readiness_state);
+            let bitwarden = Arc::new(BitwardenClient::with_profile_and_cli(
                 data_directory.join("bitwarden-cli"),
+                custom_bw_path.as_deref(),
             ));
             let (snippets, startup_error) = match storage::load(&storage_path) {
                 Ok(Some(snippets)) => (snippets, None),
@@ -535,7 +560,11 @@ pub fn run() {
                 });
             }
             productivity::setup(app.handle().clone(), events_rx)?;
-            desktop::show_on_launch(app.handle());
+            if launch_setup {
+                desktop::show_main(app.handle());
+            } else {
+                desktop::show_on_launch(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -545,7 +574,15 @@ pub fn run() {
                     productivity::dismiss(window.app_handle(), true);
                     let _ = window.hide();
                 } else if window.label() == "main" {
-                    if desktop::close_to_tray(window.app_handle()) {
+                    let onboarding_active = window
+                        .app_handle()
+                        .try_state::<readiness::ReadinessState>()
+                        .is_some_and(|s| s.is_onboarding_active());
+                    if onboarding_active {
+                        use tauri::Emitter;
+                        api.prevent_close();
+                        let _ = window.emit("confirm-onboarding-close", ());
+                    } else if desktop::close_to_tray(window.app_handle()) {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {

@@ -40,4 +40,5 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_Ime",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
 ] }

@@ -31,6 +31,15 @@ pub struct DesktopState {
     tray_available: AtomicBool,
     error: Mutex<Option<String>>,
 }
+impl DesktopState {
+    pub fn is_tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::Acquire)
+    }
+
+    pub fn current_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|e| e.clone())
+    }
+}
 #[derive(Serialize)]
 pub struct DesktopStatus {
     pub start_with_windows: bool,
@@ -200,6 +209,10 @@ pub async fn save_desktop_settings(
 #[tauri::command]
 pub fn show_main_window(app: tauri::AppHandle) {
     show_main(&app);
+}
+#[tauri::command]
+pub fn quit_app(app: tauri::AppHandle) {
+    quit(&app);
 }
 #[tauri::command]
 pub fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
