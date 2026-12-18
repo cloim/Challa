@@ -3,6 +3,7 @@ import { Minimize2, ShieldCheck } from "lucide-react";
 import { desktop } from "../api";
 import { desktopSettings, hideToTray, saveDesktopSettings, type DesktopStatus } from "../desktop";
 import { productivityState, saveProfiles } from "../productivity";
+import { GoogleDriveSettings } from "./GoogleDriveSettings";
 import type { ReadinessReport } from "../readiness";
 
 export function DesktopSettings({
@@ -54,6 +55,7 @@ export function DesktopSettings({
           <div><span className="text-sm font-medium" id="remote_input-label">원격 입력 허용</span><p className="mt-1 text-xs leading-5 text-muted">Parsec, Chrome 원격 데스크톱처럼 원격 앱이 보낸 키 입력도 단축어로 인식<br />다른 앱이 합성한 입력도 함께 인식해요. 보관함 단축어는 이 PC의 키보드로만 실행해요</p></div>
           <button type="button" role="switch" aria-checked={remoteInput} aria-labelledby="remote_input-label" className={`toggle shrink-0 ${remoteInput ? "on" : ""}`} disabled={saving} onClick={() => void changeRemoteInput(!remoteInput)}><span /></button>
         </div>}
+        <GoogleDriveSettings />
         {onOpenReadiness && <div className="flex min-h-24 items-center justify-between gap-5 px-5 py-5">
           <div>
             <span className="text-sm font-medium" id="environment_check-label">환경 점검</span>

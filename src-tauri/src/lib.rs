@@ -1,9 +1,11 @@
 mod desktop;
+mod google_sync;
 mod productivity;
 mod readiness;
 mod storage;
 use challa_bitwarden::{BitwardenClient, VaultInfo, VaultItemSummary, VaultReference};
 use challa_core::{KeyboardHook, KeyboardHookHandle, Snippet, SnippetMatcher, TriggerMode};
+use google_sync::library::Library;
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -272,7 +274,11 @@ async fn sync_vault(state: State<'_, AppState>) -> Result<VaultInfo, String> {
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn add_snippet(state: State<'_, AppState>, snippet: Snippet) -> Result<(), String> {
+async fn add_snippet(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    snippet: Snippet,
+) -> Result<(), String> {
     if let Some(error) = &state.startup_error {
         return Err(error.clone());
     }
@@ -280,33 +286,36 @@ async fn add_snippet(state: State<'_, AppState>, snippet: Snippet) -> Result<(),
     let path = state.storage_path.clone();
     let vault = Arc::clone(&state.bitwarden);
     let changes = Arc::clone(&state.changes);
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let _change = changes.lock().map_err(|e| e.to_string())?;
         let snapshot = matcher.lock().map_err(|e| e.to_string())?.clone();
-        let mut snippets: Vec<_> = snapshot.list_snippets().into_iter().cloned().collect();
-        validate(&snippet, &snippets)?;
-        let old_refs = references(&snippets);
-        snippets.retain(|other| other.id != snippet.id);
-        snippets.push(snippet.clone());
+        let current: Vec<_> = snapshot.list_snippets().into_iter().cloned().collect();
+        validate(&snippet, &current)?;
+        let old_refs = references(&current);
+        let mut library = Library::or_default(Library::load(&path)?, current);
+        library.update(snippet.id.clone(), Some(snippet));
+        let snippets = library.snippets();
         let new_refs = references(&snippets);
         if new_refs.iter().any(|r| !old_refs.contains(r)) {
             vault.prepare(&new_refs).map_err(|e| e.to_string())?;
         }
-        let replacement = SnippetMatcher::from_snippets(snippets.clone());
-        storage::save(&path, &snippets)?;
-        let previous = std::mem::replace(
-            &mut *matcher.lock().map_err(|e| e.to_string())?,
-            replacement,
-        );
-        drop(previous);
+        let replacement = SnippetMatcher::from_snippets(snippets);
+        storage::save_value(&path, &library)?;
+        *matcher.lock().map_err(|e| e.to_string())? = replacement;
         vault.retain_references(&new_refs);
         Ok(())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    google_sync::schedule(&app);
+    Ok(())
 }
 #[tauri::command]
-async fn remove_snippet(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+async fn remove_snippet(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
     if let Some(error) = &state.startup_error {
         return Err(error.clone());
     }
@@ -314,28 +323,29 @@ async fn remove_snippet(state: State<'_, AppState>, id: String) -> Result<bool, 
     let path = state.storage_path.clone();
     let vault = Arc::clone(&state.bitwarden);
     let changes = Arc::clone(&state.changes);
-    tauri::async_runtime::spawn_blocking(move || {
+    let found = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
         let _change = changes.lock().map_err(|e| e.to_string())?;
         let snapshot = matcher.lock().map_err(|e| e.to_string())?.clone();
-        let found = snapshot.get(&id).is_some();
-        let snippets: Vec<_> = snapshot
-            .list_snippets()
-            .into_iter()
-            .filter(|s| s.id != id)
-            .cloned()
-            .collect();
-        let replacement = SnippetMatcher::from_snippets(snippets.clone());
-        storage::save(&path, &snippets)?;
-        let previous = std::mem::replace(
-            &mut *matcher.lock().map_err(|e| e.to_string())?,
-            replacement,
-        );
-        drop(previous);
-        vault.retain_references(&references(&snippets));
-        Ok(found)
+        if snapshot.get(&id).is_none() {
+            return Ok(false);
+        }
+        let current = snapshot.list_snippets().into_iter().cloned().collect();
+        let mut library = Library::or_default(Library::load(&path)?, current);
+        library.update(id, None);
+        let snippets = library.snippets();
+        let refs = references(&snippets);
+        let replacement = SnippetMatcher::from_snippets(snippets);
+        storage::save_value(&path, &library)?;
+        *matcher.lock().map_err(|e| e.to_string())? = replacement;
+        vault.retain_references(&refs);
+        Ok(true)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if found {
+        google_sync::schedule(&app);
+    }
+    Ok(found)
 }
 
 pub fn run() {
@@ -411,6 +421,12 @@ pub fn run() {
             set_engine_paused,
             recover_engine,
             clear_buffer,
+            google_sync::google_drive_status,
+            google_sync::google_drive_save,
+            google_sync::google_drive_import,
+            google_sync::google_drive_login,
+            google_sync::google_drive_logout,
+            google_sync::google_drive_sync,
             list_snippets,
             add_snippet,
             remove_snippet
@@ -435,8 +451,8 @@ pub fn run() {
                 data_directory.join("bitwarden-cli"),
                 custom_bw_path.as_deref(),
             ));
-            let (snippets, startup_error) = match storage::load(&storage_path) {
-                Ok(Some(snippets)) => (snippets, None),
+            let (snippets, startup_error) = match Library::load(&storage_path) {
+                Ok(Some(library)) => (library.snippets(), None),
                 Ok(None) => (
                     vec![
                         Snippet::plain_text(
@@ -560,6 +576,7 @@ pub fn run() {
                 });
             }
             productivity::setup(app.handle().clone(), events_rx)?;
+            google_sync::setup(app.handle(), &data_directory, test_directory.is_none());
             if launch_setup {
                 desktop::show_main(app.handle());
             } else {

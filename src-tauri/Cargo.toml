@@ -25,3 +25,7 @@ tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "query"] }
+base64 = "0.23"
+sha2 = "0.10"
+getrandom = "0.4"

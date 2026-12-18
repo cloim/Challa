@@ -1,5 +1,4 @@
 //! Snippet files are encrypted for the current Windows account with DPAPI.
-use challa_core::Snippet;
 use std::path::Path;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::*;
@@ -76,13 +75,6 @@ pub fn save_value<T: serde::Serialize + ?Sized>(path: &Path, snippets: &T) -> Re
     }
     .map_err(|error| error.to_string())
 }
-pub fn load(path: &Path) -> Result<Option<Vec<Snippet>>, String> {
-    load_value(path)
-}
-pub fn save(path: &Path, snippets: &[Snippet]) -> Result<(), String> {
-    save_value(path, snippets)
-}
-
 /// Read-only in-memory Windows DPAPI check. Does not write to disk or store any secret.
 pub fn verify_dpapi_readonly() -> Result<(), String> {
     const PROBE: &[u8] = b"challa-dpapi-ok";
@@ -97,16 +89,19 @@ pub fn verify_dpapi_readonly() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use challa_core::Snippet;
     #[test]
-    fn encrypted_store_roundtrip_preserves_disabled_and_unicode_content() {
+    fn encrypted_store_roundtrip_preserves_disabled_and_unicode_content(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let path =
             std::env::temp_dir().join(format!("challa-storage-test-{}.dat", std::process::id()));
         let mut snippet = Snippet::plain_text("1", "서명", ":sig", "감사합니다.\nChalla 드림 😀");
         snippet.enabled = false;
-        save(&path, &[snippet.clone()]).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
+        save_value(&path, std::slice::from_ref(&snippet))?;
+        let bytes = std::fs::read(&path)?;
         assert!(!bytes.windows(6).any(|part| part == b"Challa"));
-        assert_eq!(load(&path).unwrap().unwrap(), vec![snippet]);
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(load_value::<Vec<Snippet>>(&path)?, Some(vec![snippet]));
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 }

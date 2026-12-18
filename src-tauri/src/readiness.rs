@@ -1515,7 +1515,7 @@ pub fn maybe_run_cli_doctor(args: &[String]) -> Option<i32> {
     let persistence = load_persistence(&persistence_path).unwrap_or_default();
 
     // Check existing encrypted stores read-only without mutating anything.
-    let startup_error = storage::load(&data_dir.join("snippets.dpapi")).err();
+    let startup_error = crate::Library::load(&data_dir.join("snippets.dpapi")).err();
     let desktop_error =
         storage::load_value::<desktop::DesktopPreferences>(&data_dir.join("desktop.dpapi")).err();
 
