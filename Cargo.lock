@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "challa"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "challa-bitwarden"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "secrecy",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "challa-core"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "challa-bitwarden",
