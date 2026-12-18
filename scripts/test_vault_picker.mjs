@@ -4,9 +4,7 @@ import { createServer } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { runUiAudit } from "./fixtures/run-ui-audit.mjs";
 const port = 4183;
 const directory = new URL("../docs/vault-picker-ui/", import.meta.url);
 await mkdir(directory, { recursive: true });
@@ -66,13 +64,7 @@ try {
   await writeFile(new URL("results.json", directory), JSON.stringify({ passed, errors }, null, 2));
   console.log(JSON.stringify({ passed }));
   await browser.close(); browser = null;
-  const audit = await new Promise(resolve => {
-    const child = spawn(process.execPath, [join(homedir(), ".agents/skills/balance/scripts/ui-audit.mjs"), "--url", url, "--project", process.cwd(), "--json"], { stdio: ["ignore", "pipe", "pipe"] });
-    let out = "", err = "";
-    child.stdout.on("data", chunk => out += chunk); child.stderr.on("data", chunk => err += chunk);
-    child.on("error", () => resolve({ code: 1, out: "", err: "audit launch failed" }));
-    child.on("close", code => resolve({ code, out, err }));
-  });
+  const audit = await runUiAudit(url);
   await writeFile(new URL("ui-audit.json", directory), JSON.stringify(audit, null, 2));
   assert.equal(audit.code, 0, audit.err || audit.out);
   console.log("balance audit passed");

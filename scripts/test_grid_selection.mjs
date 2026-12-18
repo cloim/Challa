@@ -4,9 +4,7 @@ import { createServer } from "vite";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { runUiAudit } from "./fixtures/run-ui-audit.mjs";
 import { fileURLToPath } from "node:url";
 
 const directory = new URL("../docs/grid-selection/", import.meta.url);
@@ -62,12 +60,7 @@ try {
   await page.screenshot({ path: fileURLToPath(new URL("selection.png", directory)) });
   assert.deepEqual(errors, []);
   await browser.close(); browser = null;
-  const audit = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(homedir(), ".agents/skills/balance/scripts/ui-audit.mjs"), "--url", url, "--project", process.cwd(), "--json"], { stdio: ["ignore", "pipe", "pipe"] });
-    let out = "", err = "";
-    child.stdout.on("data", chunk => out += chunk); child.stderr.on("data", chunk => err += chunk);
-    child.on("error", reject); child.on("close", code => resolve({ code, out, err }));
-  });
+  const audit = await runUiAudit(url);
   await writeFile(new URL("ui-audit.json", directory), JSON.stringify(audit, null, 2));
   assert.equal(audit.code, 0, audit.err || audit.out);
   passed.push("desktop and mobile balance audit");
