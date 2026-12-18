@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>개인정보처리방침 (Privacy Policy) — Challa</title>
+    <meta
+      name="description"
+      content="Challa 데스크톱 애플리케이션의 Google Drive OAuth 연동, appDataFolder 저장 구조, Windows DPAPI 로컬 암호화 및 데이터 삭제 방법에 관한 개인정보처리방침입니다."
+    />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/" aria-label="Challa 홈">
+          <img class="brand-icon" src="/icon.png" alt="Challa 아이콘" width="34" height="34" />
+          <span class="brand-word">Challa</span>
+        </a>
+        <nav class="nav-links" aria-label="주요 메뉴">
+          <a class="nav-link" href="/">홈</a>
+          <a class="nav-link active" href="/privacy">개인정보처리방침</a>
+          <a class="nav-link" href="https://github.com/cloim/Challa" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="doc-shell">
+      <div class="container">
+        <article class="doc-card">
+          <header class="doc-header">
+            <h1>개인정보처리방침 (Privacy Policy)</h1>
+            <p class="doc-subtitle">
+              Challa Windows 데스크톱 애플리케이션의 Google OAuth 데이터 접근 범위, 로컬 암호화 저장 및 이용자 권리 안내
+            </p>
+            <div class="doc-meta">
+              <span>서비스명: Challa</span>
+              <span>공식 홈페이지: <a href="https://challa.cloimism.com/">https://challa.cloimism.com/</a></span>
+              <span>시행일 및 최종 수정일: 2026-12-18</span>
+            </div>
+          </header>
+
+          <section class="doc-section">
+            <h2>1. 개요 (Overview)</h2>
+            <p>
+              Challa는 Windows용 텍스트 스니펫 확장, Bitwarden CLI 연동 및 선택적 Google Drive 동기화 기능을 제공하는 오픈소스 데스크톱 애플리케이션입니다.
+              Challa는 별도의 중앙 서버나 백엔드 데이터베이스를 운영하지 않으며, 모든 동기화 통신은 사용자의 로컬 PC와 사용자 본인의 Google Drive 계정 사이에서만 직접 이루어집니다.
+            </p>
+          </section>
+
+          <section class="doc-section">
+            <h2>2. Google OAuth 권한 및 접근 범위 (Google API Scope &amp; Data Accessed)</h2>
+            <p>
+              사용자가 Google Drive 동기화 기능을 직접 설정하고 로그인할 때, Challa는 아래 단일 OAuth 스코프만을 요청합니다.
+            </p>
+            <div class="callout">
+              요청 스코프(Scope): <code class="code-inline">https://www.googleapis.com/auth/drive.appdata</code>
+            </div>
+            <ul>
+              <li>
+                <strong>전용 앱 데이터 폴더만 접근:</strong> Challa는 Google Drive의 숨김 전용 공간인
+                <code class="code-inline">appDataFolder</code> 내에 저장되는 동기화 스냅샷 파일(<code class="code-inline">challa-snippets-v1.json</code>)만 생성, 조회, 수정합니다.
+              </li>
+              <li>
+                <strong>일반 드라이브 파일 미접근:</strong> 사용자의 일반 Google Drive 문서, 폴더, 사진 또는 다른 앱의 파일은 일절 열람하거나 수집하지 않습니다.
+              </li>
+              <li>
+                <strong>계정 식별 값:</strong> 다른 계정 데이터와 스니펫 라이브러리가 섞이는 것을 방지하기 위해 Google Drive <code class="code-inline">about</code> API의 불투명한 권한 식별자(<code class="code-inline">user.permissionId</code>)만 확인하며, 이메일 주소, 이름, 프로필 사진 등 추가 개인정보 스코프는 요청하지 않습니다.
+              </li>
+            </ul>
+          </section>
+
+          <section class="doc-section">
+            <h2>3. Google Drive appDataFolder 저장 구조 (Synced Data Structure)</h2>
+            <p>
+              Google Drive <code class="code-inline">appDataFolder</code>에 저장되는 동기화 데이터에는 다음 항목만 포함됩니다.
+            </p>
+            <ul>
+              <li>스니펫 목록 및 설정: 스니펫 ID, 이름, 단축어, 트리거 방식, 프로필 구분, 내용 유형, 일반 텍스트 또는 빈칸 템플릿 본문, 수정 리비전 정보</li>
+              <li>
+                <strong>Bitwarden 항목 참조 구조:</strong> Bitwarden과 연결된 스니펫의 경우 실제 비밀번호, TOTP 시크릿, 보안 메모 원문이나 마스터 비밀번호는 동기화 파일에 포함되지 않습니다. 오직
+                <strong>Bitwarden 항목 ID 및 필드 이름 참조</strong>만 저장됩니다.
+              </li>
+            </ul>
+          </section>
+
+          <section class="doc-section">
+            <h2>4. 로컬 Windows DPAPI 암호화 저장 (Local Storage &amp; Security)</h2>
+            <p>
+              로컬 PC에서 Challa가 생성하는 모든 설정과 인증 상태는 사용자 홈 디렉터리의
+              <code class="code-inline">%USERPROFILE%\.config\challa</code> 폴더에만 저장되며, 현재 Windows 사용자 계정에 묶인
+              <strong>Windows DPAPI(Data Protection API)</strong>로 암호화됩니다.
+            </p>
+            <ul>
+              <li><code class="code-inline">google-drive.dpapi</code>: 사용자가 등록한 Google OAuth 클라이언트 설정 및 액세스/리프레시 토큰</li>
+              <li><code class="code-inline">snippets.dpapi</code>: 로컬 스니펫 라이브러리 및 동기화 메타데이터</li>
+              <li><code class="code-inline">settings.dpapi</code> / <code class="code-inline">desktop.dpapi</code>: 프로필 규칙, 자동 실행 및 트레이 설정</li>
+              <li><code class="code-inline">bitwarden-cli/state.dpapi</code>: Challa 전용 Bitwarden CLI 암호화 상태 (마스터 비밀번호와 세션 키는 디스크에 저장하지 않음)</li>
+            </ul>
+          </section>
+
+          <section class="doc-section">
+            <h2>5. 제3자 공유, 광고 목적 미사용 및 Google API 정책 준수</h2>
+            <p>
+              Challa는 Google API를 통해 접근한 사용자 데이터를 제3자에게 판매, 대여, 양도하거나 공유하지 않으며, 광고 타기팅, 마케팅, 프로파일링 또는 AI 모델 학습 목적으로 사용하지 않습니다.
+            </p>
+            <p>
+              Challa's use and transfer to any other app of information received from Google APIs will adhere to the
+              <a href="https://developers.google.com/terms/api-services-user-data-policy" target="_blank" rel="noopener noreferrer">
+                Google API Services User Data Policy
+              </a>, including the Limited Use requirements.
+            </p>
+          </section>
+
+          <section class="doc-section">
+            <h2>6. 로그아웃 및 데이터 삭제 방법 (Logout &amp; Data Deletion)</h2>
+            <p>사용자는 언제든지 Google 계정 연결을 해제하고 로컬 및 Google Drive 데이터를 완전히 삭제할 수 있습니다.</p>
+            <ul>
+              <li>
+                <strong>앱 내 로그아웃:</strong> Challa의 <em>설정 &gt; Google Drive 동기화</em>에서 <strong>Google 로그아웃</strong> 버튼을 누르면 로컬 <code class="code-inline">google-drive.dpapi</code>에 저장된 OAuth 토큰이 즉시 삭제됩니다.
+              </li>
+              <li>
+                <strong>Google 계정 권한 철회:</strong>
+                <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer">Google 계정 서드파티 앱 권한 관리</a>에서 Challa의 접근 권한을 언제든 취소할 수 있습니다.
+              </li>
+              <li>
+                <strong>클라우드 동기화 데이터 삭제:</strong> Google Drive 웹 설정의 <em>앱 관리(Manage Apps)</em>에서 Challa의 숨김 앱 데이터를 삭제하면 <code class="code-inline">appDataFolder</code> 내 동기화 파일이 영구 삭제됩니다.
+              </li>
+              <li>
+                <strong>로컬 데이터 삭제:</strong> Challa를 종료한 뒤 <code class="code-inline">%USERPROFILE%\.config\challa</code> 폴더를 삭제하면 로컬에 저장된 모든 스니펫과 설정 파일이 완전히 제거됩니다.
+              </li>
+            </ul>
+          </section>
+
+          <section class="doc-section">
+            <h2>7. 개발자 연락처 (Contact)</h2>
+            <p>개인정보처리방침 또는 데이터 처리와 관련한 문의는 아래 연락처로 전달해 주세요.</p>
+            <ul>
+              <li>개발자 이메일: <a href="mailto:cloimism@gmail.com">cloimism@gmail.com</a></li>
+              <li>GitHub 저장소 및 이슈: <a href="https://github.com/cloim/Challa/issues" target="_blank" rel="noopener noreferrer">https://github.com/cloim/Challa/issues</a></li>
+            </ul>
+          </section>
+        </article>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong>Challa</strong> · Contact: <a href="mailto:cloimism@gmail.com">cloimism@gmail.com</a>
+        </div>
+        <div class="footer-links">
+          <a href="/">홈</a>
+          <a href="/privacy">개인정보처리방침</a>
+          <a href="https://github.com/cloim/Challa" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

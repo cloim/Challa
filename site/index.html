@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Challa — Windows용 텍스트 스니펫 · Bitwarden · Google Drive 동기화 도구</title>
+    <meta
+      name="description"
+      content="Challa는 Windows 환경에서 영문·한글 단축어를 문장, 빈칸 템플릿, Bitwarden 보안 필드로 빠르게 확장하고 Google Drive appDataFolder로 안전하게 동기화하는 데스크톱 앱입니다."
+    />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/" aria-label="Challa 홈">
+          <img class="brand-icon" src="/icon.png" alt="Challa 아이콘" width="34" height="34" />
+          <span class="brand-word">Challa</span>
+        </a>
+        <nav class="nav-links" aria-label="주요 메뉴">
+          <a class="nav-link active" href="/">홈</a>
+          <a class="nav-link" href="/privacy">개인정보처리방침</a>
+          <a class="nav-link" href="https://github.com/cloim/Challa" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container hero-grid">
+          <div>
+            <div class="hero-badge">Windows Desktop Text Expander</div>
+            <h1>단축어 하나로 끝나는<br />Windows 텍스트 스니펫</h1>
+            <p class="hero-lead">
+              자주 쓰는 문구, 서명, 빈칸 템플릿, 그리고 Bitwarden 보관함 항목까지.
+              영문·두벌식 한글 단축어를 즉시 치환하고 Google Drive 전용 공간(<code class="code-inline">appDataFolder</code>)으로 안전하게 동기화합니다.
+            </p>
+            <p class="hero-sub-en">
+              Challa is a Windows text expander with DPAPI-encrypted local storage, Bitwarden CLI integration, and private Google Drive appDataFolder sync.
+            </p>
+            <div class="cta-row">
+              <a
+                class="btn btn-primary"
+                href="https://github.com/cloim/Challa/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                최신 Windows 설치판 다운로드
+              </a>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/cloim/Challa"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                GitHub 저장소 보기
+              </a>
+            </div>
+          </div>
+
+          <aside class="preview-card" aria-label="Challa 스니펫 예시">
+            <div class="preview-bar">
+              <div class="preview-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <span>Challa · Ctrl+Alt+Space 빠른 호출</span>
+            </div>
+            <div class="preview-body">
+              <div class="snippet-row is-highlight">
+                <span class="chip">:sig</span>
+                <div class="snippet-meta">
+                  <div class="snippet-title">이메일 서명 · 스페이스 트리거</div>
+                  <div class="snippet-desc">안녕하세요, 담당자입니다. 확인 후 회신드립니다.</div>
+                </div>
+              </div>
+              <div class="snippet-row">
+                <span class="chip">:reply</span>
+                <div class="snippet-meta">
+                  <div class="snippet-title">빈칸 템플릿 · {{고객명}}, {{날짜}}</div>
+                  <div class="snippet-desc">입력 시 빈칸만 채워 완성 문구로 즉시 삽입</div>
+                </div>
+              </div>
+              <div class="snippet-row">
+                <span class="chip">:github_pw</span>
+                <div class="snippet-meta">
+                  <div class="snippet-title">Bitwarden 참조 · 비밀번호 입력창 지원</div>
+                  <div class="snippet-desc">항목 ID와 필드 참조만 저장, 메모리 세션 잠금 보호</div>
+                </div>
+              </div>
+              <div class="snippet-row">
+                <span class="chip">Drive Sync</span>
+                <div class="snippet-meta">
+                  <div class="snippet-title">Google Drive appDataFolder 동기화</div>
+                  <div class="snippet-desc">앱 전용 숨김 폴더에만 스니펫 스냅샷 보관</div>
+                </div>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="features-title">
+        <div class="container">
+          <div class="section-header">
+            <h2 id="features-title">핵심 기능</h2>
+            <p>Windows 입력 환경(IME, 메모장 RichEdit, 비밀번호 입력창)과 로컬 보안을 고려해 설계했습니다.</p>
+          </div>
+          <div class="feature-grid">
+            <article class="card">
+              <span class="card-tag">TEXT EXPANSION</span>
+              <h3>정확한 한글·영문 스니펫 치환</h3>
+              <p>
+                즉시, 스페이스, Enter, Tab, 구분 문자 트리거를 지원하며 두벌식 한글 상태에서 입력한 키도 대응 단축어로 자동 인식합니다.
+                빈칸 템플릿(<code class="code-inline">{{변수}}</code>), 작업 프로필(공통·업무·개인), <code class="code-inline">Ctrl+Alt+Space</code> 빠른 호출창으로 어떤 앱에서도 빠르게 문구를 삽입할 수 있습니다.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">BITWARDEN CLI</span>
+              <h3>안전한 Bitwarden 보관함 연동</h3>
+              <p>
+                공식 Bitwarden CLI를 Challa 전용 프로필로 격리 실행해 사용자 이름, 비밀번호, TOTP, 보안 메모를 단축어로 입력합니다.
+                스니펫 파일에는 실제 비밀번호가 아닌 항목 ID와 필드 참조만 저장되며, Windows 세션 잠금 시 메모리 세션도 함께 잠깁니다.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">GOOGLE DRIVE SYNC</span>
+              <h3>전용 appDataFolder 기기 간 동기화</h3>
+              <p>
+                <code class="code-inline">https://www.googleapis.com/auth/drive.appdata</code> 단일 권한만 요청해 사용자의 일반 드라이브 파일에는 접근하지 않습니다.
+                Challa 전용 숨김 공간(<code class="code-inline">appDataFolder</code>)에 스니펫 스냅샷을 동기화해 여러 Windows PC에서 동일한 스니펫을 유지할 수 있습니다.
+              </p>
+            </article>
+
+            <article class="card">
+              <span class="card-tag">WINDOWS DPAPI</span>
+              <h3>로컬 DPAPI 암호화 저장소</h3>
+              <p>
+                모든 설정과 데이터는 별도 외부 서버가 아닌 로컬 PC의 <code class="code-inline">%USERPROFILE%\.config\challa</code>에만 보관됩니다.
+                스니펫, 프로필 규칙, OAuth 토큰과 Bitwarden CLI 상태는 Windows 계정에 묶인 DPAPI로 암호화해 보호합니다.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="security-title">
+        <div class="container">
+          <div class="trust-box">
+            <div>
+              <h2 id="security-title" style="margin: 0 0 8px; font-size: 1.35rem;">개인정보 보호 및 투명성</h2>
+              <p style="margin: 0; color: var(--muted); font-size: 0.94rem;">
+                Challa는 오픈소스 프로젝트로, 사용자 데이터를 수집하는 중계 서버를 운영하지 않습니다.
+              </p>
+              <ul class="trust-list">
+                <li>Google OAuth는 <code class="code-inline">drive.appdata</code> 단일 스코프만 사용합니다.</li>
+                <li>일반 Google Drive 문서, 사진, 폴더 목록은 조회하거나 수정하지 않습니다.</li>
+                <li>Bitwarden 마스터 비밀번호와 평문 자격증명은 Google Drive로 전송되지 않습니다.</li>
+              </ul>
+            </div>
+            <div class="trust-actions">
+              <div class="trust-actions-title">문서 및 릴리스</div>
+              <a class="btn btn-primary" href="/privacy">개인정보처리방침 읽기</a>
+              <a
+                class="btn btn-secondary"
+                href="https://github.com/cloim/Challa/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                전체 릴리스 내역 (GitHub)
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong>Challa</strong> · Open-source Windows Text Expander · Contact:
+          <a href="mailto:cloimism@gmail.com">cloimism@gmail.com</a>
+        </div>
+        <div class="footer-links">
+          <a href="/">홈</a>
+          <a href="/privacy">개인정보처리방침 (Privacy Policy)</a>
+          <a href="https://github.com/cloim/Challa" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/cloim/Challa/releases/latest" target="_blank" rel="noopener noreferrer">다운로드</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
