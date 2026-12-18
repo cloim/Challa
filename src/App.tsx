@@ -4,20 +4,31 @@ import { TemplateForm } from "./components/TemplateForm";
 import { Modal } from "./components/modal/Modal.jsx";
 import { diagnoseSnippet, productivityState, profileLabels, readinessLabels, templateFields, type ProductivityState } from "./productivity";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Check, FileText, Settings, Keyboard, LayoutGrid, LockKeyhole, Pause, Play, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
+import { Check, FileText, Settings, Keyboard, LayoutGrid, LockKeyhole, Pause, Play, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Trash2, X, AlertTriangle } from "lucide-react";
 import type { ColDef, ICellRendererParams } from "ag-grid-community";
 import { DataGrid } from "./components/DataGrid";
 import { SelectControl } from "./components/SelectControl";
 import { DesktopSettings } from "./components/DesktopSettings";
+import { StartupCheckingScreen, StartupReadinessView } from "./components/StartupReadiness";
 import { showMainWindow } from "./desktop";
 import { VaultPanel, VaultReferenceEditor } from "./components/VaultPanel";
 import challaMark from "./assets/challa-mark.svg";
 import { clearBuffer, deleteSnippet, desktop, engineStatus, fieldLabel, listSnippets, pauseEngine, recoverEngine, saveSnippet, syncVault, triggerLabels, vaultInfo, type EngineStatus, type Snippet, type Trigger, type VaultInfo } from "./api";
+import { checkStartupReadiness, setOnboardingActive, type ReadinessReport } from "./readiness";
 
 const initialStatus: EngineStatus = { active: false, paused: false, vault: "Locked", error: null };
+const CHECKING_SCREEN_DELAY_MS = 300;
+type Page = "library" | "vault" | "settings" | "readiness";
+function pageFromHash(hash: string): Page {
+  if (hash === "#/vault") return "vault";
+  if (hash === "#/settings") return "settings";
+  if (hash === "#/readiness") return "readiness";
+  return "library";
+}
 // 시작 시 보관함 확인은 페이지 로드당 한 번만 한다. Bitwarden 확인은 동시에 하나만 허용되므로
 // StrictMode의 effect 재실행이 두 번째 확인을 보내면 Busy로 실패한다.
 let launchVaultCheck: Promise<VaultInfo> | null = null;
+let launchReadinessCheck: Promise<ReadinessReport> | null = null;
 function IconButton({ label, children, onClick, disabled = false }: { label: string; children: ReactNode; onClick: () => void; disabled?: boolean }) {
   return <button className="icon-button" aria-label={label} data-tip={label} onClick={onClick} disabled={disabled}>{children}</button>;
 }
@@ -29,8 +40,17 @@ export function App() {
   const [templateOpen, setTemplateOpen] = useState(false);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [templateError, setTemplateError] = useState("");
-  const [page, setPage] = useState(location.hash === "#/vault" ? "vault" : location.hash === "#/settings" ? "settings" : "library");
-  const navigate = (next: "library" | "vault" | "settings") => { location.hash = next === "vault" ? "/vault" : next === "settings" ? "/settings" : "/snippets"; setPage(next); };
+  const [page, setPage] = useState<Page>(() => pageFromHash(location.hash));
+  const navigate = (next: Page) => {
+    location.hash = next === "vault" ? "/vault" : next === "settings" ? "/settings" : next === "readiness" ? "/readiness" : "/snippets";
+    setPage(next);
+  };
+  const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
+  const [readinessChecking, setReadinessChecking] = useState(true);
+  const [showCheckingScreen, setShowCheckingScreen] = useState(false);
+  const [onboardingMode, setOnboardingMode] = useState(false);
+  const [onboardingFocusId, setOnboardingFocusId] = useState<string | null>(null);
+  const [confirmOnboardingClose, setConfirmOnboardingClose] = useState(false);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [status, setStatus] = useState(initialStatus);
   const [recovering, setRecovering] = useState(false);
@@ -60,13 +80,51 @@ export function App() {
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
+  // 앱 시작 시 읽기 전용 의존성 점검을 수행한다.
+  // 300ms 안에 끝나면 점검 화면을 깜빡이지 않고 바로 메인 화면으로 진입한다.
+  useEffect(() => {
+    let disposed = false;
+    const delay = setTimeout(() => {
+      if (!disposed) setShowCheckingScreen(true);
+    }, CHECKING_SCREEN_DELAY_MS);
+    launchReadinessCheck ??= checkStartupReadiness();
+    void launchReadinessCheck
+      .then(report => {
+        if (disposed) return;
+        clearTimeout(delay);
+        setReadiness(report);
+        setReadinessChecking(false);
+        setShowCheckingScreen(false);
+        if (report.needs_onboarding) {
+          setOnboardingFocusId(report.resume_step_id);
+          setOnboardingMode(true);
+          if (desktop) void showMainWindow().catch(() => {});
+        } else if (report.launch_setup_requested) {
+          navigate("readiness");
+          if (desktop) void showMainWindow().catch(() => {});
+        }
+      })
+      .catch(() => {
+        if (disposed) return;
+        clearTimeout(delay);
+        setReadinessChecking(false);
+        setShowCheckingScreen(false);
+      });
+    return () => {
+      disposed = true;
+      clearTimeout(delay);
+    };
+  }, []);
+  useEffect(() => {
+    void setOnboardingActive(onboardingMode).catch(() => {});
+  }, [onboardingMode]);
   // 시작할 때 로그인은 되어 있지만 잠긴 보관함이면 잠금 해제 화면부터 보여 준다.
   // 부팅 후 트레이로 자동 실행된 경우에도 잠금을 풀어야 보관함 스니펫이 동작하므로 창을 띄운다.
   // 보관함 화면은 마운트 시 직접 상태를 확인하므로, 이미 그 화면이면 중복 확인하지 않는다.
   // 사용자가 확인 중에 다른 화면으로 옮겼다면 그 선택을 존중한다.
   useEffect(() => {
     const start = location.hash;
-    if (!desktop || start === "#/vault") return;
+    if (!desktop || start === "#/vault" || onboardingMode) return;
     let disposed = false;
     launchVaultCheck ??= vaultInfo(true);
     void launchVaultCheck.then(info => {
@@ -75,8 +133,8 @@ export function App() {
       void showMainWindow().catch(e => setToast(String(e)));
     }).catch(() => {});
     return () => { disposed = true; };
-  }, []);
-  useEffect(() => { const change = () => setPage(location.hash === "#/vault" ? "vault" : location.hash === "#/settings" ? "settings" : "library"); window.addEventListener("hashchange", change); return () => window.removeEventListener("hashchange", change); }, []);
+  }, [onboardingMode]);
+  useEffect(() => { const change = () => setPage(pageFromHash(location.hash)); window.addEventListener("hashchange", change); return () => window.removeEventListener("hashchange", change); }, []);
   useEffect(() => {
     let disposed = false; const off: (() => void)[] = [];
     const subscribe = async () => {
@@ -86,6 +144,21 @@ export function App() {
         listen("library-changed", () => void refresh()),
         listen<string>("operation-error", e => setToast(e.payload)),
         listen("tauri://focus", () => void refresh()),
+        listen("open-environment-check", () => {
+          void checkStartupReadiness()
+            .then(next => {
+              setReadiness(next);
+              if (next.needs_onboarding) {
+                setOnboardingFocusId(next.resume_step_id);
+                setOnboardingMode(true);
+              } else {
+                setOnboardingMode(false);
+                navigate("readiness");
+              }
+            })
+            .catch(() => navigate("readiness"));
+        }),
+        listen("confirm-onboarding-close", () => setConfirmOnboardingClose(true)),
       ]);
       if (disposed) listeners.forEach(fn => fn()); else off.push(...listeners);
     };
@@ -185,6 +258,77 @@ export function App() {
     {confirmDelete && !isNew && <div className="rounded-lg border border-rose-400/30 bg-rose-400/5 p-3"><p className="text-xs text-rose-200">이 스니펫을 삭제할까요?</p><div className="mt-3 flex gap-2"><button type="button" className="secondary-button" onClick={() => setConfirmDelete(false)} disabled={saving}>유지</button><button type="button" className="secondary-button text-rose-300" onClick={() => void remove()} disabled={saving}>삭제 확인</button></div></div>}
   </>;
 
+  const bitwardenDep = useMemo(
+    () => readiness?.items.find(i => i.id === "bitwarden_cli") ?? null,
+    [readiness],
+  );
+  const openEnvironmentCheck = useCallback((focusId?: string) => {
+    void checkStartupReadiness()
+      .then(next => {
+        setReadiness(next);
+        if (focusId) {
+          setOnboardingFocusId(focusId);
+          setOnboardingMode(true);
+        } else {
+          setOnboardingMode(false);
+          navigate("readiness");
+        }
+      })
+      .catch(() => {
+        if (focusId && readiness) {
+          setOnboardingFocusId(focusId);
+          setOnboardingMode(true);
+        } else {
+          navigate("readiness");
+        }
+      });
+  }, [readiness]);
+  const runtimeLoss = useMemo<{ id: string; message: string } | null>(() => {
+    if (!desktop || loading || onboardingMode) return null;
+    if (!status.active || status.error) {
+      return {
+        id: "keyboard_hook",
+        message: status.error ? `전역 입력 엔진 오류: ${status.error}` : "전역 입력 엔진 연결이 끊겼어요",
+      };
+    }
+    const skipped = new Set(readiness?.persistence.skipped_optional ?? []);
+    if (product.shortcut_error && !skipped.has("quick_hotkey")) {
+      return { id: "quick_hotkey", message: product.shortcut_error };
+    }
+    const failedRequired = readiness?.items.find(i => i.required && i.status !== "ready");
+    if (failedRequired) {
+      return {
+        id: failedRequired.id,
+        message: `${failedRequired.name}: ${failedRequired.reason ?? "준비가 필요해요"}`,
+      };
+    }
+    return null;
+  }, [loading, onboardingMode, product.shortcut_error, readiness, status.active, status.error]);
+
+  if (readinessChecking && showCheckingScreen) {
+    return <StartupCheckingScreen />;
+  }
+  if (onboardingMode && readiness) {
+    return (
+      <StartupReadinessView
+        mode="onboarding"
+        report={readiness}
+        initialStepId={onboardingFocusId}
+        confirmClose={confirmOnboardingClose}
+        onCancelClose={() => setConfirmOnboardingClose(false)}
+        onReportChange={next => setReadiness(next)}
+        onComplete={next => {
+          setReadiness(next);
+          setOnboardingMode(false);
+          setOnboardingFocusId(null);
+          setConfirmOnboardingClose(false);
+          void refresh();
+        }}
+        onToast={setToast}
+      />
+    );
+  }
+
   return <div className="flex h-dvh min-h-0 flex-col bg-canvas text-ink">
     <div className="flex min-h-0 flex-1">
       <aside className="flex min-h-0 w-[210px] shrink-0 flex-col overflow-y-auto border-r border-line bg-sidebar px-4 pb-4 pt-7 max-[900px]:w-[76px] max-[900px]:px-3 max-[600px]:hidden">
@@ -195,14 +339,33 @@ export function App() {
         <nav className="flex flex-col gap-1" aria-label="스니펫 필터">
           {([ ["all", "모든 스니펫", LayoutGrid, snippets.length], ["active", "사용 중", Sparkles, enabledCount], ["disabled", "사용 중지", Pause, snippets.length - enabledCount] ] as const).map(([value, label, Icon, count]) => <button key={value} className={`nav-item ${page === "library" && filter === value ? "active" : ""}`} onClick={() => { setFilter(value); navigate("library"); }} aria-label={label} aria-current={page === "library" && filter === value ? "page" : undefined}><Icon size={16} /><span className="flex-1 max-[900px]:hidden">{label}</span><span className="nav-count max-[900px]:hidden">{count}</span></button>)}
         </nav>
-        <div className="mt-8 border-t border-line pt-5"><div className="mb-3 flex items-center justify-between px-3 text-[12px] font-semibold tracking-[.12em] text-muted max-[900px]:hidden"><span>보관함</span><LockKeyhole size={11} /></div><button className={`nav-item w-full ${page === "vault" ? "active" : ""}`} aria-label="Bitwarden 보관함 열기" aria-current={page === "vault" ? "page" : undefined} onClick={() => navigate("vault")}><ShieldCheck size={16} /><span className="max-[900px]:hidden">Bitwarden</span><span className={`ml-auto rounded border border-line px-1.5 py-0.5 text-[11px] max-[900px]:hidden ${status.vault === "Unlocked" ? "text-mint" : ""}`}>{status.vault === "Unlocked" ? "열림" : "잠김"}</span></button></div>
+        <div className="mt-8 border-t border-line pt-5"><div className="mb-3 flex items-center justify-between px-3 text-[12px] font-semibold tracking-[.12em] text-muted max-[900px]:hidden"><span>보관함</span><LockKeyhole size={11} /></div><button className={`nav-item w-full ${page === "vault" ? "active" : ""}`} aria-label="Bitwarden 보관함 열기" aria-current={page === "vault" ? "page" : undefined} onClick={() => navigate("vault")}><ShieldCheck size={16} /><span className="max-[900px]:hidden">Bitwarden</span><span className={`ml-auto rounded border border-line px-1.5 py-0.5 text-[11px] max-[900px]:hidden ${status.vault === "Unlocked" ? "text-mint" : ""}`}>{bitwardenDep?.skipped && bitwardenDep.status !== "ready" ? "건너뜀" : desktop && bitwardenDep && bitwardenDep.status !== "ready" ? "미설치" : status.vault === "Unlocked" ? "열림" : "잠김"}</span></button></div>
         <div className="mt-auto pt-6">
           <button className={`nav-item w-full ${page === "settings" ? "active" : ""}`} onClick={() => navigate("settings")} aria-label="앱 설정" aria-current={page === "settings" ? "page" : undefined}><Settings size={16} /><span className="max-[900px]:hidden">설정</span></button>
           <button className="nav-item w-full" onClick={() => setProfilesOpen(true)} aria-label="작업 프로필"><Keyboard size={16} /><span className="max-[900px]:hidden">{profileLabels[product.effective_profile]} 프로필</span></button>
         </div>
       </aside>
 
-      {page === "settings" ? <DesktopSettings /> : page === "vault" ? <VaultPanel snippets={snippets} onSaved={count => { void refresh(); setToast(`Bitwarden 스니펫 ${count}개를 암호화해 저장했어요`); }} onStatusChange={() => { void engineStatus().then(setStatus).catch(e => setToast(String(e))); }} /> : <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {page === "readiness" && readiness ? (
+        <StartupReadinessView
+          mode="check"
+          report={readiness}
+          onReportChange={next => setReadiness(next)}
+          onComplete={next => { setReadiness(next); navigate("library"); void refresh(); }}
+          onBack={() => navigate("settings")}
+          onToast={setToast}
+        />
+      ) : page === "settings" ? (
+        <DesktopSettings readiness={readiness} onOpenReadiness={() => openEnvironmentCheck()} />
+      ) : page === "vault" ? (
+        <VaultPanel
+          snippets={snippets}
+          bitwardenDep={bitwardenDep}
+          onOpenReadiness={focusId => openEnvironmentCheck(focusId)}
+          onSaved={count => { void refresh(); setToast(`Bitwarden 스니펫 ${count}개를 암호화해 저장했어요`); }}
+          onStatusChange={() => { void engineStatus().then(setStatus).catch(e => setToast(String(e))); }}
+        />
+      ) : <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex h-[76px] shrink-0 items-center justify-between gap-3 border-b border-line px-8 max-[600px]:h-[76px] max-[600px]:px-4">
           <div className="min-w-0"><h1 className="text-xl font-semibold tracking-[-.04em]" data-ui-audit-context-title>{filter === "active" ? "사용 중" : filter === "disabled" ? "사용 중지" : "모든 스니펫"}<span className="ml-3 align-middle text-xs font-normal tracking-normal text-muted">{snippets.length}</span></h1></div>
           <div className="flex shrink-0 items-center gap-2">
@@ -210,6 +373,26 @@ export function App() {
             <button className="primary-button" onClick={create} disabled={saving} aria-label="새 스니펫"><Plus size={15} /><span className="max-[450px]:hidden">새 스니펫</span></button>
           </div>
         </header>
+
+        {runtimeLoss && (
+          <div
+            role="status"
+            data-readiness-banner
+            className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-amber-300/35 bg-amber-300/10 px-8 py-2.5 text-xs text-amber-100 max-[600px]:px-4"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertTriangle size={14} className="shrink-0 text-amber-200" aria-hidden="true" />
+              <span className="min-w-0">{runtimeLoss.message}</span>
+            </div>
+            <button
+              type="button"
+              className="secondary-button h-8 shrink-0 px-2.5"
+              onClick={() => openEnvironmentCheck(runtimeLoss.id)}
+            >
+              해결하기
+            </button>
+          </div>
+        )}
 
         {!desktop && <div className="flex shrink-0 items-center gap-2 border-b border-[#3e4330] bg-[#26291d] px-8 py-2 text-xs text-[#d0d6ac] max-[600px]:px-4"><Keyboard size={13} /><span>브라우저 미리보기, 전역 치환은 데스크톱 앱에서 사용할 수 있어요</span></div>}
 

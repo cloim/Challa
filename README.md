@@ -91,7 +91,21 @@ cargo build -p challa
 | `snippets.dpapi` | 스니펫 |
 | `settings.dpapi` | 프로필 규칙 |
 | `desktop.dpapi` | 자동 실행과 트레이 설정 |
+| `readiness.json` | 시작 의존성 점검 결과와 온보딩 진행 상태 (비밀값 미포함) |
 | `bitwarden-cli/state.dpapi` | Challa 전용 Bitwarden CLI 상태 |
+
+## 시작 환경 점검과 온보딩
+
+Challa는 매 시작 시 암호화 저장소(DPAPI), 전역 입력 엔진(키보드 훅), WebView2 런타임(필수)과 시스템 트레이, 빠른 호출 단축키, Bitwarden CLI(선택)를 읽기 전용으로 병렬 점검합니다. 필수 항목이 준비되지 않은 경우에만 메인 화면 대신 단계별 온보딩을 표시하며, 설정 화면과 트레이 메뉴의 `환경 점검`에서 언제든 다시 점검할 수 있습니다.
+
+```powershell
+# 비대화형 점검 (필수 항목 미준비 시 종료 코드 1)
+./target/debug/challa.exe doctor
+./target/debug/challa.exe doctor --json
+
+# 환경 점검 화면으로 바로 실행
+./target/debug/challa.exe setup
+```
 
 ## 로컬 릴리스 빌드와 배포
 
