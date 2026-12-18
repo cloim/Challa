@@ -51,11 +51,78 @@ impl Execution<'_> {
         spawn()
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliProbeStatus {
+    Found {
+        path: PathBuf,
+        version: Option<String>,
+        version_error: Option<String>,
+    },
+    UntrustedPath {
+        path: PathBuf,
+    },
+    Missing,
+}
+
+enum CliDiscovery {
+    Trusted(Cli),
+    Untrusted(PathBuf),
+    Missing,
+}
+
+pub fn is_trusted_executable(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::trusted_cli::TrustedPaths::for_current_user()
+            .and_then(|trusted| trusted.executable(path))
+            .is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute() && path.is_file()
+    }
+}
+
+pub fn probe_cli(custom_path: Option<&Path>, timeout: Duration) -> CliProbeStatus {
+    match Cli::discover_with_custom(custom_path) {
+        CliDiscovery::Trusted(cli) => {
+            let display_path = cli
+                .script
+                .as_ref()
+                .unwrap_or(&cli.program)
+                .to_path_buf();
+            match cli.read_version(timeout) {
+                Ok(version) => CliProbeStatus::Found {
+                    path: display_path,
+                    version: Some(version),
+                    version_error: None,
+                },
+                Err(reason) => CliProbeStatus::Found {
+                    path: display_path,
+                    version: None,
+                    version_error: Some(reason),
+                },
+            }
+        }
+        CliDiscovery::Untrusted(path) => CliProbeStatus::UntrustedPath { path },
+        CliDiscovery::Missing => CliProbeStatus::Missing,
+    }
+}
+
 impl Cli {
+    #[cfg(test)]
     fn discover() -> Option<Self> {
-        let paths = std::env::var_os("PATH")?;
+        match Self::discover_with_custom(None) {
+            CliDiscovery::Trusted(cli) => Some(cli),
+            CliDiscovery::Untrusted(_) | CliDiscovery::Missing => None,
+        }
+    }
+
+    fn discover_with_custom(custom_path: Option<&Path>) -> CliDiscovery {
         #[cfg(windows)]
-        let trusted = crate::trusted_cli::TrustedPaths::for_current_user()?;
+        let Some(trusted) = crate::trusted_cli::TrustedPaths::for_current_user() else {
+            return CliDiscovery::Missing;
+        };
         #[cfg(windows)]
         let resolve = |path: &Path| trusted.executable(path);
         #[cfg(not(windows))]
@@ -64,24 +131,209 @@ impl Cli {
                 .then(|| path.canonicalize().ok())
                 .flatten()
         };
-        for dir in std::env::split_paths(&paths) {
-            let native = dir.join(if cfg!(windows) { "bw.exe" } else { "bw" });
-            if let Some(program) = resolve(&native) {
-                return Some(Self {
-                    program,
-                    script: None,
-                });
+
+        let mut untrusted: Option<PathBuf> = None;
+
+        if let Some(custom) = custom_path {
+            if let Some(program) = resolve(custom) {
+                if custom
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+                {
+                    if let Some(node) = Self::find_trusted_node(&resolve) {
+                        return CliDiscovery::Trusted(Self {
+                            program: node,
+                            script: Some(program),
+                        });
+                    }
+                } else {
+                    return CliDiscovery::Trusted(Self {
+                        program,
+                        script: None,
+                    });
+                }
+            } else if custom.is_file() {
+                untrusted = Some(custom.to_path_buf());
             }
+        }
+
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let native = dir.join(if cfg!(windows) { "bw.exe" } else { "bw" });
+                if let Some(program) = resolve(&native) {
+                    return CliDiscovery::Trusted(Self {
+                        program,
+                        script: None,
+                    });
+                } else if untrusted.is_none() && native.is_file() {
+                    untrusted = Some(native);
+                }
+                let node = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+                let script = dir.join("node_modules/@bitwarden/cli/build/bw.js");
+                match (resolve(&node), resolve(&script)) {
+                    (Some(program), Some(script)) => {
+                        return CliDiscovery::Trusted(Self {
+                            program,
+                            script: Some(script),
+                        });
+                    }
+                    _ => {
+                        if untrusted.is_none() && node.is_file() && script.is_file() {
+                            untrusted = Some(script);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                let packages_dir = PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Packages");
+                if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .starts_with("bitwarden.cli_")
+                        {
+                            let candidate = entry.path().join("bw.exe");
+                            if let Some(program) = resolve(&candidate) {
+                                return CliDiscovery::Trusted(Self {
+                                    program,
+                                    script: None,
+                                });
+                            } else if untrusted.is_none() && candidate.is_file() {
+                                untrusted = Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(app_data) = std::env::var_os("APPDATA") {
+                let script = PathBuf::from(app_data)
+                    .join("npm")
+                    .join("node_modules")
+                    .join("@bitwarden")
+                    .join("cli")
+                    .join("build")
+                    .join("bw.js");
+                if let (Some(node), Some(resolved_script)) =
+                    (Self::find_trusted_node(&resolve), resolve(&script))
+                {
+                    return CliDiscovery::Trusted(Self {
+                        program: node,
+                        script: Some(resolved_script),
+                    });
+                } else if untrusted.is_none() && script.is_file() {
+                    untrusted = Some(script);
+                }
+            }
+        }
+
+        match untrusted {
+            Some(path) => CliDiscovery::Untrusted(path),
+            None => CliDiscovery::Missing,
+        }
+    }
+
+    fn find_trusted_node(resolve: &impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+        let paths = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&paths) {
             let node = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-            let script = dir.join("node_modules/@bitwarden/cli/build/bw.js");
-            if let (Some(program), Some(script)) = (resolve(&node), resolve(&script)) {
-                return Some(Self {
-                    program,
-                    script: Some(script),
-                });
+            if let Some(program) = resolve(&node) {
+                return Some(program);
             }
         }
         None
+    }
+
+    fn read_version(&self, timeout: Duration) -> Result<String, String> {
+        #[cfg(windows)]
+        let system_path = crate::trusted_cli::system_directory()
+            .ok_or_else(|| "Windows 시스템 폴더를 확인하지 못했어요".to_owned())?;
+
+        let mut command = Command::new(&self.program);
+        if let Some(script) = &self.script {
+            command.arg(script);
+        }
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in [
+            "BW_SESSION",
+            "BW_PASSWORD",
+            "BW_CLIENTID",
+            "BW_CLIENTSECRET",
+            "CHALLA_BW_PASSWORD",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+        ] {
+            command.env_remove(key);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command
+                .creation_flags(0x08000000)
+                .current_dir(&system_path)
+                .env("PATH", &system_path);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| "Bitwarden CLI를 실행하지 못했어요".to_owned())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Bitwarden CLI 출력을 읽지 못했어요".to_owned())?;
+        let reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(1024).read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("Bitwarden CLI 버전 확인 시간이 초과됐어요".to_owned());
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("Bitwarden CLI 실행 상태를 확인하지 못했어요".to_owned());
+                }
+            }
+        }?;
+        let bytes = reader
+            .join()
+            .map_err(|_| "Bitwarden CLI 출력 읽기가 중단됐어요".to_owned())?
+            .map_err(|_| "Bitwarden CLI 출력을 읽지 못했어요".to_owned())?;
+        if !status.success() {
+            return Err("Bitwarden CLI 버전 확인이 실패했어요".to_owned());
+        }
+        let raw = std::str::from_utf8(&bytes)
+            .map_err(|_| "Bitwarden CLI 버전 형식을 읽지 못했어요".to_owned())?;
+        let first_line = raw.lines().next().unwrap_or("").trim();
+        if first_line.is_empty()
+            || first_line.len() > 32
+            || !first_line
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+        {
+            return Err("Bitwarden CLI 버전 형식을 확인하지 못했어요".to_owned());
+        }
+        Ok(first_line.to_owned())
     }
 }
 impl CliRunner for Cli {
@@ -301,7 +553,7 @@ struct State {
     suspended_key: Option<Zeroizing<Vec<u8>>>,
 }
 pub struct BitwardenClient {
-    cli: Option<Arc<dyn CliRunner>>,
+    cli: RwLock<Option<Arc<dyn CliRunner>>>,
     profile: PathBuf,
     operation: Mutex<()>,
     actions: RwLock<()>,
@@ -392,14 +644,21 @@ mod session_lock_tests {
 
 impl BitwardenClient {
     pub fn with_profile(profile: PathBuf) -> Self {
-        let cli = Cli::discover().map(|cli| Arc::new(cli) as Arc<dyn CliRunner>);
+        Self::with_profile_and_cli(profile, None)
+    }
+
+    pub fn with_profile_and_cli(profile: PathBuf, custom_cli_path: Option<&Path>) -> Self {
+        let cli = match Cli::discover_with_custom(custom_cli_path) {
+            CliDiscovery::Trusted(cli) => Some(Arc::new(cli) as Arc<dyn CliRunner>),
+            CliDiscovery::Untrusted(_) | CliDiscovery::Missing => None,
+        };
         let status = if cli.is_some() {
             VaultStatus::Locked
         } else {
             VaultStatus::Unavailable
         };
         Self {
-            cli,
+            cli: RwLock::new(cli),
             profile,
             operation: Mutex::new(()),
             actions: RwLock::new(()),
@@ -411,6 +670,26 @@ impl BitwardenClient {
             }),
             generation: AtomicU64::new(0),
         }
+    }
+
+    /// Re-discover trusted Bitwarden CLI without restarting Challa.
+    pub fn refresh_cli(&self, custom_cli_path: Option<&Path>) -> bool {
+        let discovered = match Cli::discover_with_custom(custom_cli_path) {
+            CliDiscovery::Trusted(cli) => Some(Arc::new(cli) as Arc<dyn CliRunner>),
+            CliDiscovery::Untrusted(_) | CliDiscovery::Missing => None,
+        };
+        let available = discovered.is_some();
+        if let Ok(mut slot) = self.cli.write() {
+            *slot = discovered;
+        }
+        if let Ok(mut state) = self.state.write() {
+            if available && state.status == VaultStatus::Unavailable {
+                state.status = VaultStatus::Locked;
+            } else if !available && state.status != VaultStatus::Unlocked {
+                state.status = VaultStatus::Unavailable;
+            }
+        }
+        available
     }
     pub fn status(&self) -> VaultStatus {
         self.state
@@ -426,9 +705,14 @@ impl BitwardenClient {
             .ok()
             .and_then(|s| s.session.as_ref().map(|s| s.fields.len()))
             .unwrap_or(0);
+        let cli_available = self
+            .cli
+            .read()
+            .ok()
+            .is_some_and(|cli| cli.is_some());
         VaultInfo {
             status,
-            cli_available: self.cli.is_some(),
+            cli_available,
             cached_fields: count,
         }
     }
@@ -527,10 +811,14 @@ impl BitwardenClient {
         if execution.is_cancelled() {
             return Err(Error::VaultLocked);
         }
-        self.cli
+        let runner = self
+            .cli
+            .read()
+            .map_err(|_| Error::CliUnavailable)?
             .as_ref()
-            .ok_or(Error::CliUnavailable)?
-            .run(&self.profile, args, env, &execution)
+            .map(Arc::clone)
+            .ok_or(Error::CliUnavailable)?;
+        runner.run(&self.profile, args, env, &execution)
     }
     pub fn inspect(&self) -> Result<VaultInfo, Error> {
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
@@ -1059,8 +1347,8 @@ mod tests {
                 Ok(Zeroizing::new(Vec::new()))
             }
         }
-        let mut client = BitwardenClient::with_profile("isolated-test-profile".into());
-        client.cli = Some(Arc::new(CheckInput));
+        let client = BitwardenClient::with_profile("isolated-test-profile".into());
+        *client.cli.write().unwrap() = Some(Arc::new(CheckInput));
         client
             .login(
                 " https://vault.example.com \n",
@@ -1117,7 +1405,7 @@ mod tests {
             gate,
         });
         let client = Arc::new(BitwardenClient {
-            cli: Some(mock.clone()),
+            cli: RwLock::new(Some(mock.clone())),
             profile: "isolated-test-profile".into(),
             operation: Mutex::new(()),
             actions: RwLock::new(()),
