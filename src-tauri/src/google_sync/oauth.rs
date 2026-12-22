@@ -287,11 +287,7 @@ pub(super) async fn login(http: &Client, client: &ClientSettings) -> Result<Toke
         ("access_type", "offline"),
         ("prompt", "consent select_account"),
     ]);
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", url.as_str()])
-        .creation_flags(0x08000000)
-        .spawn()
+    crate::desktop::open_external(url.as_str().as_ref())
         .map_err(|_| "기본 브라우저를 열지 못했어요")?;
     let code = tokio::time::timeout(Duration::from_secs(150), receive_callback(listener, &state))
         .await

@@ -112,9 +112,45 @@ pub fn close_to_tray(app: &tauri::AppHandle) -> bool {
             .map(|p| p.close_to_tray)
             .unwrap_or(false)
 }
+/// Lock the vault, remove the keyboard hook and give a borrowed clipboard back to the user.
+pub fn release_input(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state.bitwarden.lock();
+    let hook = state.hook.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut hook) = hook {
+        hook.stop();
+    }
+    challa_core::interactive::wait_for_clipboard(std::time::Duration::from_millis(1500));
+}
 pub fn quit(app: &tauri::AppHandle) {
-    app.state::<AppState>().bitwarden.lock();
+    release_input(app);
     app.exit(0);
+}
+/// Open a fixed URL or folder with its default app, without a shell or a PATH lookup.
+pub fn open_external(target: &std::ffi::OsStr) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+    let target: Vec<u16> = target.encode_wide().chain(Some(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(target.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    // Values above 32 mean success; smaller ones are error codes.
+    if result.0 as usize > 32 {
+        Ok(())
+    } else {
+        Err("Windows에서 연결된 앱을 열지 못했어요".into())
+    }
 }
 pub fn show_on_launch(app: &tauri::AppHandle) {
     let tray_ready = app
