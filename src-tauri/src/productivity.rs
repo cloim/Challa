@@ -1,11 +1,12 @@
-use crate::{get_engine_status, storage, AppState, Snippet};
+use crate::{get_engine_status, storage, AppState, EngineStatus, Snippet};
 use challa_core::{
     interactive, profiles::ProfileSettings, EngineEvent, PrivacyChecker, SnippetContent,
     TriggerMode,
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Receiver,
@@ -18,6 +19,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::UpdaterExt;
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+const TRAY_ID: &str = "challa-tray";
 static HOTKEY_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub struct TrayProfileMenu {
@@ -29,6 +31,22 @@ pub fn update_tray_profile_checked(app: &tauri::AppHandle, active_profile: &str)
     if let Some(menu) = app.try_state::<TrayProfileMenu>() {
         let _ = menu.work.set_checked(active_profile == "work");
         let _ = menu.personal.set_checked(active_profile == "personal");
+    }
+}
+
+/// The only status visible while the app stays in the tray.
+fn tray_tooltip(engine: Option<&EngineStatus>) -> &'static str {
+    match engine {
+        Some(engine) if !engine.active => "Challa | 입력 엔진 확인 필요",
+        Some(engine) if engine.paused => "Challa | 일시 정지됨",
+        Some(engine) if engine.error.is_some() => "Challa | 최근 치환을 확인해 주세요",
+        Some(_) => "Challa",
+        None => "Challa | 상태 확인 필요",
+    }
+}
+fn update_tray_tooltip(app: &tauri::AppHandle, engine: Option<&EngineStatus>) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tray_tooltip(engine)));
     }
 }
 
@@ -78,52 +96,47 @@ async fn perform_update_check(
     pending_update: &tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
 ) {
     let current_version = app.package_info().version.to_string();
-    {
-        let mut st = status_lock.lock().await;
-        *st = UpdateStatus::Checking;
-        apply_update_status(item, &st, &current_version);
-    }
-
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(e) => {
-            let mut st = status_lock.lock().await;
-            *st = UpdateStatus::Failed;
-            apply_update_status(item, &st, &current_version);
-            app.dialog()
-                .message(format!("업데이트 확인에 실패했어요: {e}"))
-                .title("Challa 업데이트")
-                .kind(MessageDialogKind::Error)
-                .blocking_show();
-            return;
-        }
+    set_update_status(item, status_lock, UpdateStatus::Checking, &current_version).await;
+    let result = match app.updater() {
+        Ok(updater) => updater.check().await,
+        Err(error) => Err(error),
     };
-
-    match updater.check().await {
+    let (next, failure) = match result {
         Ok(Some(update)) => {
             let version = update.version.clone();
             *pending_update.lock().await = Some(update);
-            let mut st = status_lock.lock().await;
-            *st = UpdateStatus::Available { version };
+            (UpdateStatus::Available { version }, None)
         }
         Ok(None) => {
             *pending_update.lock().await = None;
-            let mut st = status_lock.lock().await;
-            *st = UpdateStatus::UpToDate;
+            (UpdateStatus::UpToDate, None)
         }
-        Err(e) => {
-            let mut st = status_lock.lock().await;
-            *st = UpdateStatus::Failed;
-            app.dialog()
-                .message(format!("업데이트 확인에 실패했어요: {e}"))
-                .title("Challa 업데이트")
-                .kind(MessageDialogKind::Error)
-                .blocking_show();
-        }
+        Err(error) => (UpdateStatus::Failed, Some(error)),
+    };
+    set_update_status(item, status_lock, next, &current_version).await;
+    // The status lock is released first, so the tray keeps working while the dialog is open.
+    if let Some(error) = failure {
+        show_update_error(app, format!("업데이트 확인에 실패했어요: {error}"));
     }
+}
 
-    let st = status_lock.lock().await;
-    apply_update_status(item, &st, &current_version);
+async fn set_update_status(
+    item: &tauri::menu::MenuItem<Wry>,
+    status_lock: &tokio::sync::Mutex<UpdateStatus>,
+    next: UpdateStatus,
+    current_version: &str,
+) {
+    let mut status = status_lock.lock().await;
+    *status = next;
+    apply_update_status(item, &status, current_version);
+}
+
+fn show_update_error(app: &tauri::AppHandle, message: String) {
+    app.dialog()
+        .message(message)
+        .title("Challa 업데이트")
+        .kind(MessageDialogKind::Error)
+        .blocking_show();
 }
 
 /// 장시간 실행 중에도 새 릴리스를 찾도록 주기적으로 다시 확인한다.
@@ -209,46 +222,48 @@ async fn handle_update_action(
             perform_update_check(app, item, &status_lock, &pending_update).await;
         }
         UpdateStatus::Available { version } => {
-            let update_opt = pending_update.lock().await.take();
-            let update = match update_opt {
-                Some(u) => u,
-                None => match app.updater() {
-                    Ok(u) => match u.check().await {
-                        Ok(Some(new_u)) => new_u,
-                        _ => return,
-                    },
-                    _ => return,
-                },
+            let pending = pending_update.lock().await.take();
+            let Some(update) = pending else {
+                // Nothing is left to install, so look again and report the result.
+                perform_update_check(app, item, &status_lock, &pending_update).await;
+                return;
             };
-
-            {
-                let mut st = status_lock.lock().await;
-                *st = UpdateStatus::Downloading {
-                    version: version.clone(),
-                };
-                apply_update_status(item, &st, &current_version);
-            }
-
-            app.state::<AppState>().bitwarden.lock();
-            match update.download_and_install(|_, _| {}, || {}).await {
-                Ok(()) => {
-                    {
-                        let mut st = status_lock.lock().await;
-                        *st = UpdateStatus::Installing {
-                            version: version.clone(),
-                        };
-                        apply_update_status(item, &st, &current_version);
+            let downloading = UpdateStatus::Downloading {
+                version: version.clone(),
+            };
+            set_update_status(item, &status_lock, downloading, &current_version).await;
+            let result = match update.download(|_, _| {}, || {}).await {
+                Ok(installer) => {
+                    let installing = UpdateStatus::Installing {
+                        version: version.clone(),
+                    };
+                    set_update_status(item, &status_lock, installing, &current_version).await;
+                    // Installing ends this process. Until here a failure leaves the vault and
+                    // the keyboard engine untouched.
+                    let closing = app.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        crate::desktop::release_input(&closing);
+                    })
+                    .await;
+                    let installed = update.install(installer);
+                    if installed.is_err() {
+                        if let Err(error) = crate::recover_engine(app.clone()).await {
+                            let _ = app.emit("operation-error", error);
+                        }
                     }
-                    app.request_restart();
+                    installed
                 }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => app.request_restart(),
                 Err(e) => {
-                    {
-                        let mut st = status_lock.lock().await;
-                        *st = UpdateStatus::Available {
-                            version: version.clone(),
-                        };
-                        apply_update_status(item, &st, &current_version);
-                    }
+                    // Keep the verified release information for another attempt.
+                    *pending_update.lock().await = Some(update);
+                    let available = UpdateStatus::Available {
+                        version: version.clone(),
+                    };
+                    set_update_status(item, &status_lock, available, &current_version).await;
                     let fail_msg = format!(
                         "업데이트 다운로드 및 설치에 실패했습니다.\n\n{e}\n\nGitHub 릴리스 페이지를 브라우저로 여시겠습니까?"
                     );
@@ -261,9 +276,9 @@ async fn handle_update_action(
                         .blocking_show();
                     if confirmed {
                         let url = format!("https://github.com/cloim/Challa/releases/tag/v{version}");
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/c", "start", "", &url])
-                            .spawn();
+                        if let Err(error) = crate::desktop::open_external(url.as_ref()) {
+                            show_update_error(app, error);
+                        }
                     }
                 }
             }
@@ -289,11 +304,13 @@ pub struct ProductivityState {
     application: String,
     readiness: HashMap<String, String>,
     shortcut_error: Option<String>,
+    settings_error: Option<String>,
 }
 fn snapshot(state: &AppState) -> Result<ProductivityState, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let profile = state.profiles.get();
-    let ready = state.bitwarden.prepared_references();
+    let ready: HashSet<_> = state.bitwarden.prepared_references().into_iter().collect();
+    let unlocked = state.bitwarden.status() == challa_bitwarden::VaultStatus::Unlocked;
     let engine = get_engine_status_from(state);
     let matcher = state.matcher.lock().map_err(|e| e.to_string())?.clone();
     let mut readiness = HashMap::new();
@@ -309,7 +326,7 @@ fn snapshot(state: &AppState) -> Result<ProductivityState, String> {
         } else {
             match &snippet.content {
                 SnippetContent::BitwardenRef { item_id, field } => {
-                    if state.bitwarden.status() != challa_bitwarden::VaultStatus::Unlocked {
+                    if !unlocked {
                         "vault_locked"
                     } else if !ready.contains(&challa_bitwarden::VaultReference {
                         item_id: item_id.clone(),
@@ -338,6 +355,7 @@ fn snapshot(state: &AppState) -> Result<ProductivityState, String> {
         application: interactive::application(interactive::current_target()),
         readiness,
         shortcut_error: state.shortcut_error.lock().ok().and_then(|e| e.clone()),
+        settings_error: state.settings_error.lock().ok().and_then(|e| e.clone()),
     })
 }
 fn get_engine_status_from(state: &AppState) -> (bool, bool) {
@@ -352,48 +370,78 @@ fn get_engine_status_from(state: &AppState) -> (bool, bool) {
 pub fn get_productivity_state(state: State<'_, AppState>) -> Result<ProductivityState, String> {
     snapshot(&state)
 }
-#[tauri::command]
-pub async fn save_profiles(app: tauri::AppHandle, settings: ProfileSettings) -> Result<(), String> {
-    settings.validate()?;
-    let active_profile = settings.active_profile.clone();
-    let write_app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = write_app.state::<AppState>();
-        let _change = state.changes.lock().map_err(|e| e.to_string())?;
-        storage::save_value(
-            &state.storage_path.with_file_name("settings.dpapi"),
-            &settings,
-        )?;
-        state.profiles.set_key_input_apps(&settings.key_input_apps);
-        state.profiles.set_remote_input(settings.remote_input);
-        *state.settings.lock().map_err(|e| e.to_string())? = settings;
+/// A damaged settings file must not keep the app from starting. The file is kept for inspection.
+pub fn load_settings(path: &Path) -> (ProfileSettings, Option<String>) {
+    let loaded = storage::load_value::<ProfileSettings>(path).and_then(|saved| {
+        let settings = saved.unwrap_or_default();
+        settings.validate()?;
+        Ok(settings)
+    });
+    match loaded {
+        Ok(settings) => (settings, None),
+        Err(error) => {
+            tracing::warn!("Profile settings could not be loaded: {error}");
+            if let Err(error) = std::fs::copy(path, path.with_extension("damaged.dpapi")) {
+                tracing::warn!("Damaged profile settings could not be kept: {error}");
+            }
+            (
+                ProfileSettings::default(),
+                Some("작업 프로필 설정을 읽지 못해 기본값으로 시작했어요. 프로필 설정을 확인하고 다시 저장해 주세요".into()),
+            )
+        }
+    }
+}
+/// The settings lock covers the short file write. The library lock is not used here because a
+/// vault operation can hold it for a minute, which would freeze the tray menu.
+fn change_settings(
+    app: &tauri::AppHandle,
+    change: impl FnOnce(&mut ProfileSettings),
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let active_profile = {
+        let mut settings = state.settings.lock().map_err(|e| e.to_string())?;
+        let mut next = settings.clone();
+        change(&mut next);
+        next.validate()?;
+        storage::save_value(&state.storage_path.with_file_name("settings.dpapi"), &next)?;
+        state.profiles.set_key_input_apps(&next.key_input_apps);
+        state.profiles.set_remote_input(next.remote_input);
+        // Common snippets only, until the state loop applies the new profile.
         state.profiles.set_target(0, "common");
-        Ok::<_, String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    update_tray_profile_checked(&app, &active_profile);
+        *settings = next;
+        settings.active_profile.clone()
+    };
+    if let Ok(mut error) = state.settings_error.lock() {
+        *error = None;
+    }
+    update_tray_profile_checked(app, &active_profile);
     let _ = app.emit("library-changed", ());
     Ok(())
 }
 #[tauri::command]
+pub async fn save_profiles(app: tauri::AppHandle, settings: ProfileSettings) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        change_settings(&app, |current| *current = settings)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+// Runs while the user types. Keep it off the main thread, which also paints the window.
+#[tauri::command(async)]
 pub fn diagnose_snippet(
     state: State<'_, AppState>,
     snippet: Snippet,
 ) -> Result<Vec<String>, String> {
     let matcher = state.matcher.lock().map_err(|e| e.to_string())?.clone();
-    Ok(conflicts(
-        &snippet,
-        &matcher
-            .list_snippets()
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>(),
-    ))
+    Ok(conflicts(&snippet, matcher.list_snippets()))
 }
-pub fn conflicts(draft: &Snippet, rows: &[Snippet]) -> Vec<String> {
+pub fn conflicts<'a>(
+    draft: &'a Snippet,
+    rows: impl IntoIterator<Item = &'a Snippet>,
+) -> Vec<String> {
     let mut messages = Vec::new();
-    for other in rows.iter().filter(|s| {
+    let draft_matcher = challa_core::SnippetMatcher::from_snippets([draft.clone()]);
+    for other in rows.into_iter().filter(|s| {
         s.id != draft.id
             && (s.profile == draft.profile || s.profile == "common" || draft.profile == "common")
     }) {
@@ -408,8 +456,11 @@ pub fn conflicts(draft: &Snippet, rows: &[Snippet]) -> Vec<String> {
         if !other.enabled || !draft.enabled {
             continue;
         }
-        for (first, second) in [(other, draft), (draft, other)] {
-            let matcher = challa_core::SnippetMatcher::from_snippets([first.clone()]);
+        let other_matcher = challa_core::SnippetMatcher::from_snippets([other.clone()]);
+        for (matcher, first, second) in [
+            (&other_matcher, other, draft),
+            (&draft_matcher, draft, other),
+        ] {
             let mut typed = String::new();
             for ch in second.keyword.chars() {
                 typed.push(ch);
@@ -450,6 +501,27 @@ pub fn get_quick_context(state: State<'_, AppState>) -> Result<QuickContext, Str
         profile: request.profile.clone(),
     })
 }
+/// The management window is usually hidden in the tray, so a failure is shown where the user is.
+fn open_or_explain(
+    app: &tauri::AppHandle,
+    target: (usize, usize),
+    snippet_id: Option<String>,
+    expected: String,
+) {
+    let Err(error) = open(app, target, snippet_id, expected) else {
+        return;
+    };
+    let _ = app.emit("operation-error", &error);
+    if interactive::process_id(target) == std::process::id() {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("quick") {
+        if window.show().is_ok() {
+            let _ = window.set_focus();
+            let _ = window.emit("quick-error", error);
+        }
+    }
+}
 fn open(
     app: &tauri::AppHandle,
     target: (usize, usize),
@@ -458,15 +530,16 @@ fn open(
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let pid = interactive::process_id(target);
-    if pid == 0
-        || pid == std::process::id()
-        || target.1 == 0
-        || state
-            .privacy
-            .lock()
-            .map_err(|e| e.to_string())?
-            .is_input_blocked()
+    let privacy = state.privacy.lock().map_err(|e| e.to_string())?.clone();
+    // Right after a focus change the input field is still being checked.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while privacy.is_input_blocked()
+        && interactive::current_target() == target
+        && Instant::now() < deadline
     {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if pid == 0 || pid == std::process::id() || target.1 == 0 || privacy.is_input_blocked() {
         return Err("입력할 앱의 일반 입력창에서 실행해 주세요".into());
     }
     if !get_engine_status_from(&state).0 || get_engine_status_from(&state).1 {
@@ -682,7 +755,7 @@ pub fn setup(app: tauri::AppHandle, receiver: Receiver<EngineEvent>) -> anyhow::
                     .and_then(|h| h.as_ref().map(|h| h.input_revision() == revision))
                     .unwrap_or(false);
                 if unchanged && interactive::current_target() == target {
-                    let _ = open(&events_app, target, Some(snippet_id), expected);
+                    open_or_explain(&events_app, target, Some(snippet_id), expected);
                 }
             }
             let _ = events_app.emit(
@@ -692,7 +765,7 @@ pub fn setup(app: tauri::AppHandle, receiver: Receiver<EngineEvent>) -> anyhow::
         }
     });
     std::thread::spawn(move || {
-        let mut previous = String::new();
+        let mut previous = None;
         let mut last_pid = 0;
         let mut application = String::new();
         let mut previous_library = 0;
@@ -700,11 +773,9 @@ pub fn setup(app: tauri::AppHandle, receiver: Receiver<EngineEvent>) -> anyhow::
             let state = app.state::<AppState>();
             let target = interactive::current_target();
             let pid = interactive::process_id(target);
-            if pid != 0 && pid != std::process::id() {
-                if pid != last_pid {
-                    application = interactive::application(target);
-                    last_pid = pid;
-                }
+            if pid != 0 && pid != std::process::id() && pid != last_pid {
+                application = interactive::application(target);
+                last_pid = pid;
             }
             if let Ok(settings) = state.settings.lock() {
                 state
@@ -717,28 +788,25 @@ pub fn setup(app: tauri::AppHandle, receiver: Receiver<EngineEvent>) -> anyhow::
                 .lock()
                 .map(|m| m.revision())
                 .unwrap_or_default();
-            let ready = state.bitwarden.prepared_references();
             let settings = state.settings.lock().ok().map(|s| s.clone());
             let shortcut_error = state.shortcut_error.lock().ok().and_then(|e| e.clone());
-            let serialized = serde_json::to_string(&(
-                &engine,
+            // Compared about seven times a second. The readiness of every snippet is only rebuilt
+            // when one of these inputs changed.
+            let current = Some((
+                engine.clone(),
                 revision,
-                &ready,
-                &settings,
+                state.bitwarden.fields_revision(),
+                settings,
                 state.profiles.get(),
-                &application,
+                application.clone(),
                 shortcut_error,
-            ))
-            .unwrap_or_default();
-            if serialized != previous {
+            ));
+            if current != previous {
                 if let Ok(mut product) = snapshot(&state) {
                     product.application = application.clone();
-                    previous = serialized;
-                    let active_profile = settings
-                        .as_ref()
-                        .map(|s| s.active_profile.as_str())
-                        .unwrap_or("work");
-                    update_tray_profile_checked(&app, active_profile);
+                    update_tray_profile_checked(&app, &product.settings.active_profile);
+                    update_tray_tooltip(&app, engine.as_ref());
+                    previous = current;
                     let _ = app.emit("engine-state", &engine);
                     let _ = app.emit("productivity-state", &product);
                     if revision != previous_library {
@@ -789,13 +857,12 @@ fn spawn_hotkey_listener(shortcut_app: tauri::AppHandle) -> bool {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message == WM_HOTKEY {
-                    let _ = open(
+                    open_or_explain(
                         &shortcut_app,
                         interactive::current_target(),
                         None,
                         String::new(),
-                    )
-                    .map_err(|e| shortcut_app.emit("operation-error", e));
+                    );
                 }
             }
             let _ = UnregisterHotKey(None, 1);
@@ -917,7 +984,7 @@ fn setup_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
     let status_click = update_status.clone();
     let pending_click = pending_update.clone();
 
-    TrayIconBuilder::with_id("challa-tray")
+    TrayIconBuilder::with_id(TRAY_ID)
         .icon(tauri::include_image!("icons/icon.png"))
         .tooltip("Challa")
         .menu(&menu)
@@ -970,27 +1037,14 @@ fn setup_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
                     crate::desktop::show_main(app);
                 }
                 "work" | "personal" => {
-                    let _change = match state.changes.lock() {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    let mut settings = match state.settings.lock() {
-                        Ok(s) => s,
-                        Err(_) => return,
-                    };
-                    let mut next = settings.clone();
-                    next.active_profile = event.id.as_ref().into();
-                    match storage::save_value(
-                        &state.storage_path.with_file_name("settings.dpapi"),
-                        &next,
-                    ) {
-                        Ok(()) => {
-                            *settings = next.clone();
-                            update_tray_profile_checked(app, &next.active_profile);
+                    if let Err(error) =
+                        change_settings(app, |next| next.active_profile = event.id.as_ref().into())
+                    {
+                        // Windows already toggled the clicked item. Show the profile in use again.
+                        if let Ok(settings) = state.settings.lock() {
+                            update_tray_profile_checked(app, &settings.active_profile);
                         }
-                        Err(error) => {
-                            let _ = app.emit("operation-error", error);
-                        }
+                        let _ = app.emit("operation-error", error);
                     }
                 }
                 "pause" => {
@@ -1031,6 +1085,55 @@ fn setup_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_settings_start_with_defaults_and_are_kept() {
+        let path =
+            std::env::temp_dir().join(format!("challa-settings-{}.dpapi", std::process::id()));
+        let kept = path.with_extension("damaged.dpapi");
+        assert_eq!(load_settings(&path), (ProfileSettings::default(), None));
+        let saved = ProfileSettings {
+            active_profile: "personal".into(),
+            ..Default::default()
+        };
+        storage::save_value(&path, &saved).unwrap();
+        assert_eq!(load_settings(&path), (saved, None));
+        std::fs::write(&path, b"damaged").unwrap();
+        let (settings, error) = load_settings(&path);
+        assert_eq!(settings, ProfileSettings::default());
+        assert!(error.is_some());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"damaged");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(kept).unwrap();
+    }
+
+    #[test]
+    fn the_tray_tooltip_names_the_state_that_stops_expansion() {
+        let mut engine = EngineStatus {
+            active: true,
+            paused: false,
+            vault: "Locked".into(),
+            error: None,
+        };
+        assert_eq!(tray_tooltip(Some(&engine)), "Challa");
+        engine.error = Some("오류".into());
+        assert!(tray_tooltip(Some(&engine)).contains("최근 치환"));
+        engine.paused = true;
+        assert!(tray_tooltip(Some(&engine)).contains("일시 정지"));
+        engine.active = false;
+        assert!(tray_tooltip(Some(&engine)).contains("엔진"));
+    }
+
+    #[test]
+    fn conflicts_in_a_large_library_are_found_quickly() {
+        let rows: Vec<_> = (0..10_000)
+            .map(|i| Snippet::plain_text(i.to_string(), "이름", format!(":key{i}"), "본문"))
+            .collect();
+        let draft = Snippet::plain_text("draft", "새 항목", ":key", "본문");
+        let started = Instant::now();
+        assert!(!conflicts(&draft, &rows).is_empty());
+        eprintln!("conflicts with 10,000 snippets: {:?}", started.elapsed());
+    }
 
     #[test]
     fn background_update_check_keeps_user_driven_states() {
@@ -1100,15 +1203,16 @@ mod tests {
     fn conflicts_include_prefix_suffix_and_overlapping_delimiters() {
         let short = Snippet::plain_text("1", "짧은 서명", ":sig", "a");
         let long = Snippet::plain_text("2", "긴 서명", ":signature", "b");
-        assert!(!conflicts(&long, &[short.clone()]).is_empty());
+        assert!(!conflicts(&long, [&short]).is_empty());
+        assert!(!conflicts(&short, [&long]).is_empty());
         let mut isolated = long.clone();
         isolated.profile = "personal".into();
         let mut work = short.clone();
         work.profile = "work".into();
-        assert!(conflicts(&isolated, &[work]).is_empty());
+        assert!(conflicts(&isolated, [&work]).is_empty());
         let delimiter =
             Snippet::plain_text_with_trigger("3", "구분", ":sig", "c", TriggerMode::Delimiter);
         let space = Snippet::plain_text_with_trigger("4", "공백", ":sig", "d", TriggerMode::Space);
-        assert!(!conflicts(&space, &[delimiter]).is_empty());
+        assert!(!conflicts(&space, [&delimiter]).is_empty());
     }
 }

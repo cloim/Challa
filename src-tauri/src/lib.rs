@@ -20,6 +20,7 @@ pub struct AppState {
     privacy: Mutex<Arc<challa_core::WindowsPrivacyGuard>>,
     quick: Mutex<Option<productivity::QuickRequest>>,
     shortcut_error: Mutex<Option<String>>,
+    settings_error: Mutex<Option<String>>,
     matcher: Arc<Mutex<SnippetMatcher>>,
     bitwarden: Arc<BitwardenClient>,
     changes: Arc<Mutex<()>>,
@@ -471,10 +472,8 @@ pub fn run() {
                 ),
                 Err(error) => (vec![], Some(error)),
             };
-            let settings: challa_core::profiles::ProfileSettings =
-                storage::load_value(&storage_path.with_file_name("settings.dpapi"))?
-                    .unwrap_or_default();
-            settings.validate()?;
+            let (settings, settings_error) =
+                productivity::load_settings(&storage_path.with_file_name("settings.dpapi"));
             let profiles = Arc::new(challa_core::profiles::ProfileContext::default());
             profiles.set_key_input_apps(&settings.key_input_apps);
             profiles.set_remote_input(settings.remote_input);
@@ -498,6 +497,7 @@ pub fn run() {
                 privacy: Mutex::new(privacy),
                 quick: Mutex::new(None),
                 shortcut_error: Mutex::new(None),
+                settings_error: Mutex::new(settings_error),
                 hook: Mutex::new(hook),
                 engine_error: Mutex::new(hook_error),
                 engine_events: events_tx,
@@ -624,6 +624,7 @@ mod tests {
             privacy: Mutex::new(Arc::new(challa_core::WindowsPrivacyGuard::new())),
             quick: Mutex::new(None),
             shortcut_error: Mutex::new(None),
+            settings_error: Mutex::new(None),
             matcher,
             bitwarden: Arc::new(BitwardenClient::with_profile(
                 std::env::temp_dir().join("challa-recovery-test"),

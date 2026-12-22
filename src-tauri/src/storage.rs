@@ -32,7 +32,7 @@ fn protect(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
                 &mut output,
             )
         };
-        result.map_err(|error| format!("스니펫 암호화 저장소: {error}"))?;
+        result.map_err(|error| format!("암호화 저장소: {error}"))?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         // The DPAPI buffer also contains plaintext on decrypt.
         std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize).zeroize();
@@ -48,7 +48,7 @@ pub fn load_value<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<
     let plaintext = zeroize::Zeroizing::new(protect(&ciphertext, false)?);
     serde_json::from_slice(&plaintext)
         .map(Some)
-        .map_err(|error| format!("저장된 스니펫을 확인해 주세요: {error}"))
+        .map_err(|error| format!("저장된 데이터를 읽지 못했어요: {error}"))
 }
 pub fn save_value<T: serde::Serialize + ?Sized>(path: &Path, snippets: &T) -> Result<(), String> {
     let plaintext =
@@ -57,7 +57,11 @@ pub fn save_value<T: serde::Serialize + ?Sized>(path: &Path, snippets: &T) -> Re
     let parent = path.parent().ok_or("저장소 경로를 확인해 주세요")?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let temp = path.with_extension("pending");
-    std::fs::write(&temp, ciphertext).map_err(|error| error.to_string())?;
+    // Reach the disk before the replacement, or a power loss could leave an empty library.
+    let mut file = std::fs::File::create(&temp).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, &ciphertext).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())?;
+    drop(file);
     // MoveFileEx replaces atomically on Windows. Keep the old file if saving fails.
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;

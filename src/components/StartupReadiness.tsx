@@ -163,7 +163,7 @@ export function StartupReadinessView({
   onReportChange: (next: ReadinessReport) => void;
   onComplete: (next: ReadinessReport) => void;
   onBack?: () => void;
-  onToast?: (message: string) => void;
+  onToast?: (message: string, failed?: boolean) => void;
 }) {
   const [stepOrder, setStepOrder] = useState<string[]>(() => {
     const initialSteps = buildOnboardingSteps(report, initialStepId);
@@ -236,7 +236,7 @@ export function StartupReadinessView({
         onToast?.("명령을 클립보드에 복사했어요");
         setTimeout(() => setCopiedKey(prev => (prev === key ? null : prev)), 2000);
       } catch {
-        onToast?.("클립보드에 복사하지 못했어요. 텍스트를 직접 선택해 복사해 주세요");
+        onToast?.("클립보드에 복사하지 못했어요. 텍스트를 직접 선택해 복사해 주세요", true);
       }
     },
     [onToast],
@@ -275,7 +275,7 @@ export function StartupReadinessView({
         if (focusId) {
           setFeedbackById(prev => ({ ...prev, [focusId]: { kind: "error", message } }));
         }
-        onToast?.(message);
+        onToast?.(message, true);
         return null;
       } finally {
         setRechecking(false);

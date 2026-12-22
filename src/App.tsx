@@ -13,11 +13,12 @@ import { StartupCheckingScreen, StartupReadinessView } from "./components/Startu
 import { showMainWindow } from "./desktop";
 import { VaultPanel, VaultReferenceEditor } from "./components/VaultPanel";
 import challaMark from "./assets/challa-mark.svg";
-import { clearBuffer, deleteSnippet, desktop, engineStatus, fieldLabel, listSnippets, pauseEngine, recoverEngine, saveSnippet, syncVault, triggerLabels, vaultInfo, type EngineStatus, type Snippet, type Trigger, type VaultInfo } from "./api";
+import { clearBuffer, deleteSnippet, desktop, engineStatus, fieldLabel, listSnippets, pauseEngine, recoverEngine, saveSnippet, syncVault, triggerLabels, checkedVaultInfo, type EngineStatus, type Snippet, type Trigger } from "./api";
 import { checkStartupReadiness, setOnboardingActive, type ReadinessReport } from "./readiness";
 
 const initialStatus: EngineStatus = { active: false, paused: false, vault: "Locked", error: null };
 const CHECKING_SCREEN_DELAY_MS = 300;
+interface Toast { text: string; failed?: boolean; action?: { label: string; run: () => void } }
 type Page = "library" | "vault" | "settings" | "readiness";
 function pageFromHash(hash: string): Page {
   if (hash === "#/vault") return "vault";
@@ -25,9 +26,6 @@ function pageFromHash(hash: string): Page {
   if (hash === "#/readiness") return "readiness";
   return "library";
 }
-// 시작 시 보관함 확인은 페이지 로드당 한 번만 한다. Bitwarden 확인은 동시에 하나만 허용되므로
-// StrictMode의 effect 재실행이 두 번째 확인을 보내면 Busy로 실패한다.
-let launchVaultCheck: Promise<VaultInfo> | null = null;
 let launchReadinessCheck: Promise<ReadinessReport> | null = null;
 function IconButton({ label, children, onClick, disabled = false }: { label: string; children: ReactNode; onClick: () => void; disabled?: boolean }) {
   return <button className="icon-button" aria-label={label} data-tip={label} onClick={onClick} disabled={disabled}>{children}</button>;
@@ -63,12 +61,21 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [toast, setToast] = useState("");
+  const [toast, showToast] = useState<Toast | null>(null);
+  const setToast = useCallback((text: string) => showToast({ text }), []);
+  const setFailure = useCallback((error: unknown) => showToast({ text: error instanceof Error ? error.message : String(error), failed: true }), []);
+  const [holdToast, setHoldToast] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const dirty = !!draft && JSON.stringify(draft) !== original;
   const isNew = !!draft && !snippets.some(s => s.id === draft.id);
   const closeEditor = () => { setDraft(null); setOriginal(""); };
+  const discardDraft = () => {
+    if (draft && dirty && (draft.name || draft.keyword || bodyOf(draft))) {
+      showToast({ text: "저장하지 않은 내용을 닫았어요", action: { label: "이어서 편집", run: () => { setDraft(draft); setOriginal(original); setFormError(""); setConfirmDelete(false); navigate("library"); } } });
+    }
+    closeEditor();
+  };
   const enabledCount = snippets.filter(s => s.enabled).length;
 
   const refresh = useCallback(async () => {
@@ -120,20 +127,18 @@ export function App() {
   }, [onboardingMode]);
   // 시작할 때 로그인은 되어 있지만 잠긴 보관함이면 잠금 해제 화면부터 보여 준다.
   // 부팅 후 트레이로 자동 실행된 경우에도 잠금을 풀어야 보관함 스니펫이 동작하므로 창을 띄운다.
-  // 보관함 화면은 마운트 시 직접 상태를 확인하므로, 이미 그 화면이면 중복 확인하지 않는다.
   // 사용자가 확인 중에 다른 화면으로 옮겼다면 그 선택을 존중한다.
   useEffect(() => {
     const start = location.hash;
     if (!desktop || start === "#/vault" || onboardingMode) return;
     let disposed = false;
-    launchVaultCheck ??= vaultInfo(true);
-    void launchVaultCheck.then(info => {
+    void checkedVaultInfo().then(info => {
       if (disposed || info.status !== "Locked" || location.hash !== start) return;
       navigate("vault");
-      void showMainWindow().catch(e => setToast(String(e)));
+      void showMainWindow().catch(setFailure);
     }).catch(() => {});
     return () => { disposed = true; };
-  }, [onboardingMode]);
+  }, [onboardingMode, setFailure]);
   useEffect(() => { const change = () => setPage(pageFromHash(location.hash)); window.addEventListener("hashchange", change); return () => window.removeEventListener("hashchange", change); }, []);
   useEffect(() => {
     let disposed = false; const off: (() => void)[] = [];
@@ -142,7 +147,7 @@ export function App() {
         listen<EngineStatus | null>("engine-state", e => { if (e.payload) setStatus(e.payload); }),
         listen<ProductivityState>("productivity-state", e => setProduct(e.payload)),
         listen("library-changed", () => void refresh()),
-        listen<string>("operation-error", e => setToast(e.payload)),
+        listen<string>("operation-error", e => setFailure(e.payload)),
         listen("tauri://focus", () => void refresh()),
         listen("open-environment-check", () => {
           void checkStartupReadiness()
@@ -166,7 +171,7 @@ export function App() {
     const visible = () => { if (!document.hidden) void refresh(); };
     document.addEventListener("visibilitychange", visible);
     return () => { disposed = true; off.forEach(fn => fn()); document.removeEventListener("visibilitychange", visible); };
-  }, [refresh]);
+  }, [refresh, setFailure]);
   useEffect(() => {
     if (!draft) { setWarnings([]); setTemplateError(""); return; }
     try { if (draft.template && "PlainText" in draft.content) templateFields(draft.content.PlainText); setTemplateError(""); }
@@ -175,9 +180,16 @@ export function App() {
     const timer = setTimeout(() => { void diagnoseSnippet(draft, snippets).then(w => { if (!disposed) setWarnings(w); }).catch(e => { if (!disposed) setWarnings([String(e)]); }); }, 150);
     return () => { disposed = true; clearTimeout(timer); };
   }, [draft, snippets]);
-  useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(""), 3500); return () => clearTimeout(timer); }, [toast]);
-  useEffect(() => { if (status.error) setToast(status.error); }, [status.error]);
-  useEffect(() => { if (product.shortcut_error) setToast(product.shortcut_error); }, [product.shortcut_error]);
+  // 오류는 창이 트레이에 숨겨진 동안에도 생기므로 사용자가 닫을 때까지 유지한다.
+  useEffect(() => {
+    if (!toast || toast.failed || holdToast) return;
+    const timer = setTimeout(() => showToast(null), toast.action ? 10_000 : 3500);
+    return () => clearTimeout(timer);
+  }, [toast, holdToast]);
+  useEffect(() => { if (!toast) setHoldToast(false); }, [toast]);
+  useEffect(() => { if (status.error) setFailure(status.error); }, [status.error, setFailure]);
+  useEffect(() => { if (product.shortcut_error) setFailure(product.shortcut_error); }, [product.shortcut_error, setFailure]);
+  useEffect(() => { if (product.settings_error) setFailure(product.settings_error); }, [product.settings_error, setFailure]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") { event.preventDefault(); searchRef.current?.focus(); }
@@ -196,7 +208,10 @@ export function App() {
   const readyOf = useCallback((s: Snippet) => product.readiness[s.id] ?? (!s.enabled ? "disabled" : (s.profile ?? "common") !== "common" && s.profile !== product.effective_profile ? "profile" : "BitwardenRef" in s.content ? "vault_locked" : s.template && s.content.PlainText.includes("{{") ? "template" : "ready"), [product]);
   const resolveReadiness = (reason: string) => {
     if (reason === "vault_locked") navigate("vault");
-    else if (reason === "field_missing") void syncVault().then(() => refresh()).catch(e => setToast(String(e)));
+    else if (reason === "field_missing") void syncVault().then(info => {
+      if (info.missing_fields) setFailure(`준비하지 못한 보관함 필드가 ${info.missing_fields}개 있어요. 항목이 삭제됐거나 마스터 비밀번호 재확인이 필요한지 확인하고 스니펫에서 필드를 다시 선택해 주세요`);
+      return refresh();
+    }).catch(setFailure);
     else if (reason === "profile") setProfilesOpen(true);
     else if (reason === "paused") void toggleEngine();
     else if (reason === "engine_error") void refresh();
@@ -232,13 +247,13 @@ export function App() {
   };
   const toggleEngine = async () => {
     try { await pauseEngine(!status.paused); setStatus(await engineStatus()); }
-    catch (error) { setToast(String(error)); }
+    catch (error) { setFailure(error); }
   };
   const recover = async () => {
     if (recovering) return;
     setRecovering(true);
     try { setStatus(await recoverEngine()); setToast("입력 엔진을 복구했어요. 단축어를 다시 입력해 주세요"); }
-    catch (error) { setToast(String(error)); void engineStatus().then(setStatus).catch(() => {}); }
+    catch (error) { setFailure(error); void engineStatus().then(setStatus).catch(() => {}); }
     finally { setRecovering(false); }
   };
 
@@ -324,7 +339,7 @@ export function App() {
           setConfirmOnboardingClose(false);
           void refresh();
         }}
-        onToast={setToast}
+        onToast={(text, failed) => showToast({ text, failed })}
       />
     );
   }
@@ -353,7 +368,7 @@ export function App() {
           onReportChange={next => setReadiness(next)}
           onComplete={next => { setReadiness(next); navigate("library"); void refresh(); }}
           onBack={() => navigate("settings")}
-          onToast={setToast}
+          onToast={(text, failed) => showToast({ text, failed })}
         />
       ) : page === "settings" ? (
         <DesktopSettings readiness={readiness} onOpenReadiness={() => openEnvironmentCheck()} />
@@ -363,7 +378,7 @@ export function App() {
           bitwardenDep={bitwardenDep}
           onOpenReadiness={focusId => openEnvironmentCheck(focusId)}
           onSaved={count => { void refresh(); setToast(`Bitwarden 스니펫 ${count}개를 암호화해 저장했어요`); }}
-          onStatusChange={() => { void engineStatus().then(setStatus).catch(e => setToast(String(e))); }}
+          onStatusChange={() => { void engineStatus().then(setStatus).catch(setFailure); }}
         />
       ) : <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex h-[76px] shrink-0 items-center justify-between gap-3 border-b border-line px-8 max-[600px]:h-[76px] max-[600px]:px-4">
@@ -412,16 +427,21 @@ export function App() {
       {desktop && <button className="flex shrink-0 items-center gap-1.5 hover:text-ink disabled:opacity-40" disabled={!status.active || recovering} onClick={() => void toggleEngine()} aria-label={status.paused ? "엔진 재개" : "엔진 일시 정지"}>{status.paused ? <Play size={10} /> : <Pause size={10} />}<span className="max-[500px]:hidden">{status.paused ? "재개" : "일시 정지"}</span></button>}
       {desktop && <button className="flex shrink-0 items-center gap-1.5 hover:text-ink disabled:opacity-40" disabled={recovering} aria-busy={recovering} aria-label="엔진 복구" data-tip="단축어가 멈추면 입력 엔진을 다시 시작해요" onClick={() => void recover()}><RefreshCw size={12} className={recovering ? "animate-spin" : ""} /><span className="whitespace-nowrap max-[700px]:hidden">{recovering ? "복구 중" : "엔진 복구"}</span></button>}
       <button className="ml-auto flex shrink-0 items-center gap-1.5 hover:text-mint" onClick={() => navigate(page === "vault" ? "library" : "vault")} aria-label={page === "vault" ? "스니펫으로 돌아가기" : "보관함 열기"}><LockKeyhole size={12} />{page === "vault" ? "스니펫" : "보관함"}</button>
-      <button className="flex shrink-0 items-center gap-1.5 hover:text-ink" aria-label="버퍼 비우기" onClick={() => void clearBuffer().then(() => setToast(desktop ? "입력 버퍼를 지웠어요" : "데스크톱 앱에서 입력 버퍼를 관리해요")).catch(e => setToast(String(e)))}><ShieldCheck size={12} /><span className="max-[600px]:hidden">버퍼 비우기</span></button>
+      <button className="flex shrink-0 items-center gap-1.5 hover:text-ink" aria-label="버퍼 비우기" onClick={() => void clearBuffer().then(() => setToast(desktop ? "입력 버퍼를 지웠어요" : "데스크톱 앱에서 입력 버퍼를 관리해요")).catch(setFailure)}><ShieldCheck size={12} /><span className="max-[600px]:hidden">버퍼 비우기</span></button>
       <button className="flex shrink-0 items-center gap-1.5 hover:text-mint min-[601px]:hidden" onClick={() => navigate("settings")} aria-label="앱 설정"><Settings size={12} />설정</button>
     </footer>
     {profilesOpen && <ProfileSettings settings={product.settings} recentApplication={product.application} onClose={() => setProfilesOpen(false)} onSaved={() => { void refresh(); setToast("작업 프로필을 저장했어요"); }} />}
-    {draft && page === "library" && <Modal isOpen key={draft.id} title={isNew ? "새 스니펫" : "스니펫 편집"} size="md" storageKey="snippet-editor" closeOnOverlayClick={false} initialFocusRef={nameRef} onClose={() => { if (!saving) closeEditor(); }}
-      footer={<>{!isNew && <button type="button" className="icon-button mr-auto text-rose-300" aria-label="스니펫 삭제" data-tip="스니펫 삭제" disabled={saving} onClick={() => setConfirmDelete(v => !v)}><Trash2 size={15} /></button>}{!isNew && dirty && <span className="text-[12px] text-muted max-[450px]:hidden">저장하지 않은 변경사항</span>}<button type="button" className="secondary-button" disabled={saving} onClick={closeEditor}>취소</button><button className="primary-button" type="submit" form="snippet-form" disabled={saving || !dirty}><Check size={14} />{saving ? "저장 중" : "저장"}</button></>}>
+    {draft && page === "library" && <Modal isOpen key={draft.id} title={isNew ? "새 스니펫" : "스니펫 편집"} size="md" storageKey="snippet-editor" closeOnOverlayClick={false} initialFocusRef={nameRef} onClose={() => { if (!saving) discardDraft(); }}
+      footer={<>{!isNew && <button type="button" className="icon-button mr-auto text-rose-300" aria-label="스니펫 삭제" data-tip="스니펫 삭제" disabled={saving} onClick={() => setConfirmDelete(v => !v)}><Trash2 size={15} /></button>}{!isNew && dirty && <span className="text-[12px] text-muted max-[450px]:hidden">저장하지 않은 변경사항</span>}<button type="button" className="secondary-button" disabled={saving} onClick={discardDraft}>취소</button><button className="primary-button" type="submit" form="snippet-form" disabled={saving || !dirty}><Check size={14} />{saving ? "저장 중" : "저장"}</button></>}>
       <form id="snippet-form" className="flex flex-col gap-5" onSubmit={save} aria-label={isNew ? "새 스니펫 작성" : "스니펫 편집기"}>{editorFields}</form>
     </Modal>}
     {templateOpen && draft && "PlainText" in draft.content && <Modal isOpen onClose={() => setTemplateOpen(false)} title="템플릿 입력 시험" storageKey="template-preview"><TemplateForm text={draft.content.PlainText} onCancel={() => setTemplateOpen(false)} submitLabel="확인" onSubmit={async () => { setTemplateOpen(false); setToast("완성 문구를 확인했어요"); }} /></Modal>}
-    {toast && <div className="toast" role="status" data-ui-audit-overlay><Check size={15} className="shrink-0 text-mint" /><span>{toast}</span><button onClick={() => setToast("")} aria-label="알림 닫기"><X size={13} /></button></div>}
+    {toast && <div className={`toast ${toast.failed ? "failed" : ""}`} role="status" data-ui-audit-overlay onFocus={() => setHoldToast(true)} onBlur={() => setHoldToast(false)} onMouseEnter={() => setHoldToast(true)} onMouseLeave={() => setHoldToast(false)}>
+      {toast.failed ? <AlertTriangle size={15} className="shrink-0 text-amber-200" aria-hidden="true" /> : <Check size={15} className="shrink-0 text-mint" aria-hidden="true" />}
+      <span className="min-w-0 break-words">{toast.text}</span>
+      {toast.action && <button className="shrink-0 font-semibold text-mint" onClick={() => { toast.action?.run(); showToast(null); }}>{toast.action.label}</button>}
+      <button className="shrink-0" onClick={() => showToast(null)} aria-label="알림 닫기"><X size={13} /></button>
+    </div>}
   </div>;
 }
 export default App;
