@@ -1,6 +1,7 @@
 use super::{library::Snapshot, oauth};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 const FILES: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
@@ -75,21 +76,28 @@ struct FileList {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct File {
     id: String,
+    md5_checksum: Option<String>,
 }
+
+/// Downloaded files by ID with the checksum Drive reported for them.
+pub(super) type Downloads = HashMap<String, (String, Snapshot)>;
 
 pub(super) async fn pull(
     http: &Client,
     access: &str,
+    downloads: &mut Downloads,
 ) -> Result<Vec<(String, Snapshot)>, DriveError> {
-    pull_from(http, FILES, access).await
+    pull_from(http, FILES, access, downloads).await
 }
 
 async fn pull_from(
     http: &Client,
     files: &str,
     access: &str,
+    downloads: &mut Downloads,
 ) -> Result<Vec<(String, Snapshot)>, DriveError> {
     let mut snapshots = Vec::new();
     let mut next = None::<String>;
@@ -97,7 +105,10 @@ async fn pull_from(
         let mut request = http.get(files).bearer_auth(access).query(&[
             ("spaces", "appDataFolder"),
             ("q", "name = 'challa-snippets-v1.json' and trashed = false"),
-            ("fields", "nextPageToken,incompleteSearch,files(id)"),
+            (
+                "fields",
+                "nextPageToken,incompleteSearch,files(id,md5Checksum)",
+            ),
         ]);
         if let Some(page) = &next {
             request = request.query(&[("pageToken", page)]);
@@ -120,6 +131,12 @@ async fn pull_from(
             {
                 return Err("Drive 동기화 파일 ID를 확인할 수 없어요".to_owned().into());
             }
+            if let Some((known, snapshot)) = downloads.get(&file.id) {
+                if file.md5_checksum.as_ref() == Some(known) {
+                    snapshots.push((file.id, snapshot.clone()));
+                    continue;
+                }
+            }
             let error = "Drive에서 동기화 파일을 읽지 못했어요";
             let response = send(
                 http.get(format!("{files}/{}", file.id))
@@ -132,6 +149,14 @@ async fn pull_from(
                 .json::<Snapshot>()
                 .await
                 .map_err(|_| error.to_owned())?;
+            match file.md5_checksum {
+                Some(checksum) => {
+                    downloads.insert(file.id.clone(), (checksum, snapshot.clone()));
+                }
+                None => {
+                    downloads.remove(&file.id);
+                }
+            }
             snapshots.push((file.id, snapshot));
         }
         match list.next_page_token {
@@ -141,7 +166,10 @@ async fn pull_from(
                     .to_owned()
                     .into())
             }
-            None => return Ok(snapshots),
+            None => {
+                downloads.retain(|id, _| snapshots.iter().any(|(listed, _)| listed == id));
+                return Ok(snapshots);
+            }
         }
     }
 }
@@ -203,12 +231,28 @@ mod tests {
             (
                 "GET /files?",
                 "pageToken=next",
-                r#"{"files":[{"id":"remote"}]}"#,
+                r#"{"files":[{"id":"remote","md5Checksum":"first"}]}"#,
             ),
             (
                 "GET /files/remote?alt=media",
                 "",
                 r#"{"version":1,"device":"remote-device","rows":{}}"#,
+            ),
+            // The unchanged file is listed again without another download.
+            (
+                "GET /files?",
+                "md5Checksum",
+                r#"{"files":[{"id":"remote","md5Checksum":"first"}]}"#,
+            ),
+            (
+                "GET /files?",
+                "",
+                r#"{"files":[{"id":"remote","md5Checksum":"second"}]}"#,
+            ),
+            (
+                "GET /files/remote?alt=media",
+                "",
+                r#"{"version":1,"device":"changed-device","rows":{}}"#,
             ),
             (
                 "POST /files?uploadType=multipart",
@@ -253,7 +297,8 @@ mod tests {
         let http = Client::builder()
             .timeout(std::time::Duration::from_secs(4))
             .build()?;
-        let rows = pull_from(&http, &files, "fixture-access")
+        let mut downloads = Downloads::new();
+        let rows = pull_from(&http, &files, "fixture-access", &mut downloads)
             .await
             .map_err(DriveError::message)?;
         let [(id, snapshot)] = rows.as_slice() else {
@@ -261,6 +306,13 @@ mod tests {
         };
         assert_eq!(id, "remote");
         assert_eq!(snapshot.device, "remote-device");
+        for expected in ["remote-device", "changed-device"] {
+            let rows = pull_from(&http, &files, "fixture-access", &mut downloads)
+                .await
+                .map_err(DriveError::message)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1.device, expected);
+        }
         push_to(&http, &files, "fixture-access", snapshot, None)
             .await
             .map_err(DriveError::message)?;

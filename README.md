@@ -214,12 +214,12 @@ Google 연결은 선택 기능입니다. 로그인 전이나 인터넷 연결이
 1. Google Cloud 프로젝트에서 [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com)를 활성화합니다.
 2. [Google Auth Platform](https://console.cloud.google.com/auth/overview)에서 OAuth 동의 화면을 구성합니다. 외부 앱을 테스트 상태로 운영한다면 로그인할 계정을 테스트 사용자에 추가합니다. 테스트 상태의 갱신 토큰에는 [Google의 만료 정책](https://developers.google.com/identity/protocols/oauth2#expiration)이 적용됩니다.
 3. Google Cloud Console의 [OAuth 클라이언트](https://console.cloud.google.com/auth/clients)에서 **데스크톱 앱** 유형으로 클라이언트를 만들고 `client_id`와 `client_secret`을 확인합니다. Challa는 로그인할 때 임의 포트의 IPv4 루프백 주소를 사용합니다. [Google 데스크톱 OAuth 문서](https://developers.google.com/identity/protocols/oauth2/native-app)
-4. Windows용 Challa의 **설정 → Google Drive 동기화**에서 두 값을 입력하고 **OAuth 설정 저장**을 누릅니다. JSON 파일이 있으면 **고급 옵션 → OAuth 설정 가져오기**에서 선택할 수 있어요. 이어서 **Google 로그인**을 누르고 기본 브라우저에서 동의합니다. 다른 PC에서도 같은 OAuth 클라이언트와 Google 계정을 사용합니다.
+4. Windows용 Challa의 **설정 → Google Drive 동기화**에서 두 값을 입력하고 **OAuth 설정 저장**을 누릅니다. JSON 파일이 있으면 **고급 옵션 → OAuth 설정 가져오기**에서 선택할 수 있어요. 이어서 **Google 로그인**을 누르고 기본 브라우저에서 동의합니다. 브라우저를 닫았다면 **로그인 취소**로 바로 다시 시작할 수 있어요. 다른 PC에서도 같은 OAuth 클라이언트와 Google 계정을 사용합니다.
 
 Challa는 PKCE S256과 일회용 'state'로 로그인 응답을 확인합니다. 요청 범위는 'https://www.googleapis.com/auth/drive.appdata' 하나입니다. 스니펫 본문, 스니펫 옵션, 삭제 기록 및 Bitwarden 항목 참조가 Drive의 Challa 전용 'appDataFolder'에 저장됩니다. Bitwarden 참조에는 항목 ID와 필드 유형이 포함됩니다. 보관함에서 가져온 실제 비밀번호와 필드 값은 각 PC의 Bitwarden 연결을 통해 사용합니다. [Google Drive 앱 데이터 문서](https://developers.google.com/workspace/drive/api/guides/appdata)
 
 OAuth 클라이언트 설정, 액세스 토큰, 갱신 토큰과 마지막 성공 시각은 '%USERPROFILE%/.config/challa/google-drive.dpapi'에 Windows 사용자 DPAPI로 암호화해 저장합니다. 가져오기에서 선택한 원본 JSON은 사용자가 관리합니다. 로컬 스니펫과 최초 연결 계정 식별 정보, 리비전 및 삭제 기록은 기존 'snippets.dpapi'에 저장합니다. 기존 스니펫 배열은 계속 읽을 수 있으며 다음 저장 시 리비전 형식으로 기록해요. 연결된 라이브러리는 첫 계정과 클라이언트에 묶입니다. Google 로그아웃은 이 PC의 토큰을 지우고 동기화를 멈춥니다. 로컬 스니펫과 Drive 데이터는 계속 보관됩니다.
 
-로그인, 앱 시작, 스니펫 변경, **지금 동기화**에서 동기화를 실행합니다. 연결 중에는 60초마다 다시 확인합니다. 각 PC는 자신이 쓴 변경 기록을 별도 Drive 파일에 올립니다. 같은 스니펫의 동시 변경은 리비전과 PC 식별자로 승자를 결정합니다. 삭제도 리비전을 가진 기록이므로 오래된 복사본으로 되살아나지 않습니다. 서로 다른 항목에 같은 단축어가 생기면 두 항목을 보존하고, 충돌하는 낮은 리비전의 단축어를 비활성화합니다. 단축어를 바꾸면 두 항목을 함께 사용할 수 있어요.
+로그인, 앱 시작, 스니펫 변경, **지금 동기화**에서 동기화를 실행합니다. 연결 중에는 60초마다 다시 확인하고, 내용이 바뀐 Drive 파일만 내려받습니다. 각 PC는 자신이 쓴 변경 기록을 별도 Drive 파일에 올립니다. 같은 스니펫의 동시 변경은 리비전과 PC 식별자로 승자를 결정합니다. 삭제도 리비전을 가진 기록이므로 오래된 복사본으로 되살아나지 않습니다. 서로 다른 항목에 같은 단축어가 생기면 두 항목을 보존하고, 충돌하는 낮은 리비전의 단축어를 비활성화합니다. 단축어를 바꾸면 두 항목을 함께 사용할 수 있어요.
 
 동기화 UI는 'node scripts/test_google_drive_ui.mjs'로 검증합니다. 두 Windows PC에서 실제 연동을 확인할 때는 같은 계정으로 로그인한 뒤 생성, 수정, 삭제를 각각 반대편에서 확인합니다. 한 PC를 오프라인으로 전환하고 양쪽에서 다른 스니펫을 수정한 뒤 다시 연결해 두 변경이 모두 반영되는지도 확인해 주세요.

@@ -51,8 +51,8 @@ export function GoogleDriveSettings() {
         setClientId("");
         setClientSecret("");
       }
-    } catch {
-      setError("Google Drive 작업을 시작하지 못했어요. 잠시 후 다시 시도해 주세요");
+    } catch (reason) {
+      setError(typeof reason === "string" ? reason : "Google Drive 작업을 시작하지 못했어요. 잠시 후 다시 시도해 주세요");
     } finally {
       setPending(null);
     }
@@ -128,6 +128,7 @@ export function GoogleDriveSettings() {
             <div className="flex flex-wrap gap-2">
               <button type="submit" className="secondary-button" disabled={busy}>{pending === "save" ? "저장 중" : "OAuth 설정 저장"}</button>
               {status.configured && <button type="button" className="secondary-button" disabled={busy} onClick={() => void run("login")}>Google 로그인</button>}
+              {status.activity === "connecting" && <button type="button" className="secondary-button" onClick={() => void invoke("google_drive_cancel_login").catch(() => setError("로그인을 취소하지 못했어요"))}>로그인 취소</button>}
             </div>
           </form>
           <details className="text-xs leading-5 text-muted">

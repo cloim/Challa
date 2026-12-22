@@ -1,6 +1,9 @@
-use challa_core::Snippet;
+use challa_core::{Snippet, TriggerMode};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(super) struct Revision(u64, String);
@@ -163,8 +166,14 @@ impl Library {
         });
         let mut active: Vec<Snippet> = Vec::new();
         let mut conflicts = Vec::new();
+        // Only snippets sharing a trigger can conflict, so compare within that group.
+        let mut triggers: HashMap<(String, TriggerMode), Vec<Snippet>> = HashMap::new();
         for mut snippet in rows.into_iter().filter_map(|row| row.snippet.clone()) {
-            if snippet.enabled && crate::validate(&snippet, &active).is_ok() {
+            let same_trigger = triggers
+                .entry((snippet.keyword.clone(), snippet.trigger_mode))
+                .or_default();
+            if snippet.enabled && crate::validate(&snippet, same_trigger).is_ok() {
+                same_trigger.push(snippet.clone());
                 active.push(snippet);
             } else {
                 snippet.enabled = false;
@@ -187,7 +196,7 @@ mod tests {
             super::super::oauth::random_string()?
         ));
         let saved = Snippet::plain_text("legacy", "기존 항목", ":old", "기존 내용");
-        crate::storage::save_value(&path, &[saved.clone()])?;
+        crate::storage::save_value(&path, std::slice::from_ref(&saved))?;
         let mut existing = Library::load(&path)?.ok_or("Missing legacy library")?;
         existing.prepare_device()?;
         assert_eq!(existing.snippets(), vec![saved.clone()]);
@@ -203,6 +212,20 @@ mod tests {
         fresh.merge(&migrated.authored())?;
         assert_eq!(fresh.snippets(), vec![saved]);
         Ok(())
+    }
+
+    #[test]
+    fn a_large_library_is_resolved_quickly() {
+        let snippets = (0..10_000)
+            .map(|i| {
+                Snippet::plain_text(i.to_string(), "이름", format!(":key{}", i % 9_999), "본문")
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let snippets = Library::new(snippets, 1).snippets();
+        eprintln!("10,000 snippets resolved in {:?}", started.elapsed());
+        assert_eq!(snippets.len(), 10_000);
+        assert_eq!(snippets.iter().filter(|s| s.enabled).count(), 9_999);
     }
 
     #[test]

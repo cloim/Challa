@@ -425,6 +425,7 @@ pub fn run() {
             google_sync::google_drive_save,
             google_sync::google_drive_import,
             google_sync::google_drive_login,
+            google_sync::google_drive_cancel_login,
             google_sync::google_drive_logout,
             google_sync::google_drive_sync,
             list_snippets,

@@ -39,12 +39,23 @@ pub(crate) struct Status {
     error: Option<String>,
 }
 
+/// What this run already knows about the connected account. Reset when the account may change.
+#[derive(Default)]
+struct Session {
+    account_verified: bool,
+    downloads: drive::Downloads,
+}
+
+/// The stored time only matters after a restart, so an idle sync does not rewrite the file.
+const SAVE_SYNC_TIME_MS: u64 = 10 * 60 * 1000;
+
 pub(crate) struct GoogleSync {
     path: PathBuf,
     enabled: bool,
     status: Mutex<Status>,
-    operation: AsyncMutex<()>,
+    operation: AsyncMutex<Session>,
     pending: Notify,
+    cancel_login: Notify,
 }
 
 impl GoogleSync {
@@ -72,8 +83,9 @@ impl GoogleSync {
             path,
             enabled,
             status: Mutex::new(status),
-            operation: AsyncMutex::new(()),
+            operation: AsyncMutex::default(),
             pending: Notify::new(),
+            cancel_login: Notify::new(),
         }
     }
 
@@ -257,10 +269,11 @@ pub(crate) async fn google_drive_login(app: AppHandle) -> Result<Status, String>
     if !service.enabled {
         return Err("Google 연결을 사용할 수 없는 실행 환경이에요".into());
     }
-    let _operation = service.operation.try_lock().map_err(|_| BUSY)?;
+    let mut session = service.operation.try_lock().map_err(|_| BUSY)?;
     if service.status()?.connected {
         return service.status();
     }
+    *session = Session::default();
     service.publish(&app, |status| {
         status.activity = Some("connecting");
         status.error = None;
@@ -268,7 +281,10 @@ pub(crate) async fn google_drive_login(app: AppHandle) -> Result<Status, String>
     let result = async {
         let mut credentials = service.read()?;
         let http = http()?;
-        let tokens = oauth::login(&http, &credentials.client).await?;
+        let tokens = tokio::select! {
+            tokens = oauth::login(&http, &credentials.client) => tokens?,
+            _ = service.cancel_login.notified() => return Ok(()),
+        };
         let account = drive::account(&http, &tokens.access)
             .await
             .map_err(DriveError::message)?;
@@ -279,16 +295,23 @@ pub(crate) async fn google_drive_login(app: AppHandle) -> Result<Status, String>
             status.connected = true;
             status.activity = Some("syncing");
         });
-        sync(&app, &service, &http, &mut credentials).await
+        sync(&app, &service, &http, &mut credentials, &mut session).await
     }
     .await;
     service.finish(&app, result)
 }
 
+/// Ends the wait for the browser. Without a waiting login this does nothing.
+#[tauri::command]
+pub(crate) fn google_drive_cancel_login(app: AppHandle) {
+    app.state::<GoogleSync>().cancel_login.notify_waiters();
+}
+
 #[tauri::command]
 pub(crate) async fn google_drive_logout(app: AppHandle) -> Result<Status, String> {
     let service = app.state::<GoogleSync>();
-    let _operation = service.operation.try_lock().map_err(|_| BUSY)?;
+    let mut session = service.operation.try_lock().map_err(|_| BUSY)?;
+    *session = Session::default();
     let mut credentials = service.read()?;
     credentials.tokens = None;
     credentials.last_sync_ms = None;
@@ -308,7 +331,7 @@ pub(crate) async fn google_drive_sync(app: AppHandle) -> Result<Status, String> 
 }
 
 async fn run_sync(app: &AppHandle, service: &GoogleSync) -> Result<Status, String> {
-    let _operation = service.operation.try_lock().map_err(|_| BUSY)?;
+    let mut session = service.operation.try_lock().map_err(|_| BUSY)?;
     if !service.status()?.connected {
         return service.status();
     }
@@ -318,7 +341,7 @@ async fn run_sync(app: &AppHandle, service: &GoogleSync) -> Result<Status, Strin
     });
     let result = async {
         let mut credentials = service.read()?;
-        sync(app, service, &http()?, &mut credentials).await
+        sync(app, service, &http()?, &mut credentials, &mut session).await
     }
     .await;
     service.finish(app, result)
@@ -393,6 +416,7 @@ async fn sync(
     service: &GoogleSync,
     http: &Client,
     credentials: &mut Credentials,
+    session: &mut Session,
 ) -> Result<(), String> {
     if credentials
         .tokens
@@ -401,19 +425,24 @@ async fn sync(
     {
         refresh_credentials(app, service, http, credentials).await?;
     }
-    match sync_once(app, http, credentials).await {
+    match sync_once(app, http, credentials, session).await {
         Err(DriveError::Unauthorized) => {
             refresh_credentials(app, service, http, credentials).await?;
-            sync_once(app, http, credentials)
+            sync_once(app, http, credentials, session)
                 .await
                 .map_err(DriveError::message)?;
         }
         result => result.map_err(DriveError::message)?,
     }
-    let completed = Some(now_ms());
-    credentials.last_sync_ms = completed;
-    service.save(credentials)?;
-    service.publish(app, |status| status.last_sync_ms = completed);
+    let completed = now_ms();
+    if credentials
+        .last_sync_ms
+        .is_none_or(|saved| completed.abs_diff(saved) >= SAVE_SYNC_TIME_MS)
+    {
+        credentials.last_sync_ms = Some(completed);
+        service.save(credentials)?;
+    }
+    service.publish(app, |status| status.last_sync_ms = Some(completed));
     Ok(())
 }
 
@@ -421,15 +450,20 @@ async fn sync_once(
     app: &AppHandle,
     http: &Client,
     credentials: &Credentials,
+    session: &mut Session,
 ) -> Result<(), DriveError> {
     let access = &credentials
         .tokens
         .as_ref()
         .ok_or_else(|| "Google 로그인이 필요해요".to_owned())?
         .access;
-    let account = drive::account(http, access).await?;
-    bind_library(app, &account, &credentials.client.client_id)?;
-    let snapshots = drive::pull(http, access).await?;
+    // Refreshed tokens always belong to the account that logged in.
+    if !session.account_verified {
+        let account = drive::account(http, access).await?;
+        bind_library(app, &account, &credentials.client.client_id)?;
+        session.account_verified = true;
+    }
+    let snapshots = drive::pull(http, access, &mut session.downloads).await?;
     let merge_app = app.clone();
     let (authored, current_file) = tauri::async_runtime::spawn_blocking(move || {
         let state = merge_app.state::<AppState>();
