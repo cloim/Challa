@@ -6,7 +6,7 @@ mod profile;
 #[cfg(windows)]
 mod trusted_cli;
 
-pub use client::{is_trusted_executable, probe_cli, BitwardenClient, CliProbeStatus};
+pub use client::{is_trusted_executable, probe_cli, BitwardenClient, CliProbeStatus, CliStamp};
 pub use error::BitwardenError;
 pub use models::{
     BitwardenField, SecretFieldValue, VaultInfo, VaultItemSummary, VaultReference, VaultStatus,

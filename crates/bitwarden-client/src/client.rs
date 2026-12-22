@@ -83,20 +83,65 @@ pub fn is_trusted_executable(path: &Path) -> bool {
     }
 }
 
-pub fn probe_cli(custom_path: Option<&Path>, timeout: Duration) -> CliProbeStatus {
+/// Identifies one installed CLI file. Starting the CLI only to read its version takes seconds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct CliStamp {
+    path: PathBuf,
+    size: u64,
+    created_ms: u64,
+    modified_ms: u64,
+    version: String,
+}
+
+impl CliStamp {
+    fn new(path: &Path, version: String) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let millis = |time: std::io::Result<std::time::SystemTime>| {
+            let elapsed = time.ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some(elapsed.as_millis() as u64)
+        };
+        Some(Self {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            // npm restores a fixed modification time, so the creation time detects reinstalls.
+            created_ms: millis(metadata.created())?,
+            modified_ms: millis(metadata.modified())?,
+            version,
+        })
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        Self::new(path, self.version.clone()).as_ref() == Some(self)
+    }
+}
+
+/// Resolves and verifies the CLI path every time. `stamp` skips only the version command, and is
+/// replaced when another file is found.
+pub fn probe_cli(
+    custom_path: Option<&Path>,
+    timeout: Duration,
+    stamp: &mut Option<CliStamp>,
+) -> CliProbeStatus {
     match Cli::discover_with_custom(custom_path) {
         CliDiscovery::Trusted(cli) => {
-            let display_path = cli
-                .script
-                .as_ref()
-                .unwrap_or(&cli.program)
-                .to_path_buf();
-            match cli.read_version(timeout) {
-                Ok(version) => CliProbeStatus::Found {
+            let display_path = cli.script.as_ref().unwrap_or(&cli.program).to_path_buf();
+            if let Some(known) = stamp.as_ref().filter(|known| known.matches(&display_path)) {
+                return CliProbeStatus::Found {
                     path: display_path,
-                    version: Some(version),
+                    version: Some(known.version.clone()),
                     version_error: None,
-                },
+                };
+            }
+            *stamp = None;
+            match cli.read_version(timeout) {
+                Ok(version) => {
+                    *stamp = CliStamp::new(&display_path, version.clone());
+                    CliProbeStatus::Found {
+                        path: display_path,
+                        version: Some(version),
+                        version_error: None,
+                    }
+                }
                 Err(reason) => CliProbeStatus::Found {
                     path: display_path,
                     version: None,
@@ -336,6 +381,24 @@ impl Cli {
         Ok(first_line.to_owned())
     }
 }
+
+/// Inline module for `node --import`, so no extra file has to be installed or trusted.
+fn fast_cli() -> String {
+    const SOURCE: &str = include_str!("fast_cli.mjs");
+    let mut url = String::from("data:text/javascript,");
+    url.extend(
+        url::form_urlencoded::byte_serialize(SOURCE.as_bytes()).map(|part| {
+            // Form encoding writes spaces as '+', which a data URL would keep literally.
+            if part == "+" {
+                "%20"
+            } else {
+                part
+            }
+        }),
+    );
+    url
+}
+
 impl CliRunner for Cli {
     fn run(
         &self,
@@ -368,7 +431,7 @@ impl CliRunner for Cli {
         std::fs::create_dir_all(profile).map_err(|_| Error::CommandFailed)?;
         let mut command = Command::new(&self.program);
         if let Some(script) = &self.script {
-            command.arg(script);
+            command.arg("--import").arg(fast_cli()).arg(script);
         }
         command
             .args(args)
@@ -531,6 +594,7 @@ fn classify_cli_failure(args: &[&str], stdout: &[u8], stderr: &[u8]) -> Error {
         return Error::AuthenticationRejected;
     }
     match args.first().copied() {
+        Some("get") if has(&["not found"]) => Error::ItemNotFound(String::new()),
         Some("config") => Error::ServerConfiguration,
         Some("login") => Error::AuthenticationFailed,
         _ => Error::CommandFailed,
@@ -544,6 +608,8 @@ enum Cached {
 struct Session {
     key: Zeroizing<String>,
     fields: HashMap<VaultReference, Cached>,
+    /// Requested by enabled snippets, but absent from the vault or not allowed to be used.
+    unavailable: Vec<VaultReference>,
     summaries: Option<Vec<VaultItemSummary>>,
 }
 struct State {
@@ -559,6 +625,7 @@ pub struct BitwardenClient {
     actions: RwLock<()>,
     state: RwLock<State>,
     generation: AtomicU64,
+    cache_revision: AtomicU64,
 }
 
 #[cfg(all(test, windows))]
@@ -574,6 +641,7 @@ mod session_lock_tests {
             state.session = Some(Session {
                 key: Zeroizing::new("fixture-resume-key".into()),
                 fields: HashMap::new(),
+                unavailable: Vec::new(),
                 summaries: Some(Vec::new()),
             });
         }
@@ -669,6 +737,7 @@ impl BitwardenClient {
                 suspended_key: None,
             }),
             generation: AtomicU64::new(0),
+            cache_revision: AtomicU64::new(0),
         }
     }
 
@@ -699,21 +768,22 @@ impl BitwardenClient {
     }
     pub fn info(&self) -> VaultInfo {
         let status = self.status();
-        let count = self
+        let (cached_fields, missing_fields) = self
             .state
             .read()
             .ok()
-            .and_then(|s| s.session.as_ref().map(|s| s.fields.len()))
-            .unwrap_or(0);
-        let cli_available = self
-            .cli
-            .read()
-            .ok()
-            .is_some_and(|cli| cli.is_some());
+            .and_then(|s| {
+                s.session
+                    .as_ref()
+                    .map(|s| (s.fields.len(), s.unavailable.len()))
+            })
+            .unwrap_or_default();
+        let cli_available = self.cli.read().ok().is_some_and(|cli| cli.is_some());
         VaultInfo {
             status,
             cli_available,
-            cached_fields: count,
+            cached_fields,
+            missing_fields,
         }
     }
     pub fn lock(&self) {
@@ -774,10 +844,18 @@ impl BitwardenClient {
         state.session = Some(Session {
             key,
             fields: HashMap::new(),
+            unavailable: Vec::new(),
             summaries: None,
         });
         state.status = VaultStatus::Unlocked;
         Ok(true)
+    }
+    /// Changes whenever the set of usable fields may have changed.
+    pub fn fields_revision(&self) -> (u64, u64) {
+        (
+            self.generation(),
+            self.cache_revision.load(Ordering::Acquire),
+        )
     }
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
@@ -968,6 +1046,7 @@ impl BitwardenClient {
         state.session = Some(Session {
             key,
             fields: HashMap::new(),
+            unavailable: Vec::new(),
             summaries: None,
         });
         state.status = VaultStatus::Unlocked;
@@ -1039,6 +1118,7 @@ impl BitwardenClient {
             let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
             let session = state.session.as_mut().ok_or(Error::VaultLocked)?;
             session.fields.clear();
+            session.unavailable.clear();
             session.summaries = None;
             // Invalidate queued copies of the old fields even if sync later fails.
             let epoch = self
@@ -1050,28 +1130,37 @@ impl BitwardenClient {
         self.run_at(epoch, &["sync"], &[("BW_SESSION", &key)])?;
         Ok(())
     }
-    pub fn prepare(&self, references: &[VaultReference]) -> Result<(), Error> {
+    /// Caches every usable reference. References to deleted items, missing fields or items that
+    /// need the master password are returned with their reason and never block the others.
+    pub fn prepare(
+        &self,
+        references: &[VaultReference],
+    ) -> Result<Vec<(VaultReference, Error)>, Error> {
         let _op = self.operation.try_lock().map_err(|_| Error::Busy)?;
         let (epoch, key) = self.lease()?;
-        let missing: Vec<_> = {
+        let (missing, listed): (Vec<_>, bool) = {
             let state = self.state.read().map_err(|_| Error::VaultLocked)?;
             let session = state.session.as_ref().ok_or(Error::VaultLocked)?;
-            references
-                .iter()
-                .filter(|r| !session.fields.contains_key(*r))
-                .collect()
+            (
+                references
+                    .iter()
+                    .filter(|r| !session.fields.contains_key(*r))
+                    .collect(),
+                session.summaries.is_some(),
+            )
         };
-        if references.iter().any(|r| !valid_item_id(&r.item_id)) {
-            return Err(Error::FieldNotFound);
-        }
+        let mut unavailable = Vec::new();
         let mut fields = HashMap::new();
         let mut items = HashMap::new();
-        let bulk = missing
+        let distinct = missing
             .iter()
             .map(|r| &r.item_id)
+            .filter(|id| valid_item_id(id))
             .collect::<std::collections::HashSet<_>>()
-            .len()
-            > 1;
+            .len();
+        // The vault screen needs the whole list right after unlocking. Starting the CLI dominates
+        // the cost, so even a single reference is served by that one list.
+        let bulk = distinct > 1 || (distinct == 1 && !listed);
         let mut summaries = None;
         if bulk {
             let bytes = self.run_at(epoch, &["list", "items"], &[("BW_SESSION", &key)])?;
@@ -1091,28 +1180,34 @@ impl BitwardenClient {
                 // Unselected secrets are dropped here, never retained in the session.
             }
         }
+        // Without a bulk fetch, every reference points to the same item.
+        let mut absent = false;
         for reference in missing {
-            if !items.contains_key(&reference.item_id) {
-                if bulk {
-                    return Err(Error::ItemNotFound(reference.item_id.clone()));
+            let id = &reference.item_id;
+            if !bulk && valid_item_id(id) && !items.contains_key(id) && !absent {
+                match self.run_at(epoch, &["get", "item", id], &[("BW_SESSION", &key)]) {
+                    Ok(bytes) => {
+                        let item: Item =
+                            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+                        if item.id == *id {
+                            items.insert(id.clone(), item);
+                        }
+                    }
+                    Err(Error::ItemNotFound(_)) => absent = true,
+                    Err(error) => return Err(error),
                 }
-                let bytes = self.run_at(
-                    epoch,
-                    &["get", "item", &reference.item_id],
-                    &[("BW_SESSION", &key)],
-                )?;
-                let item: Item =
-                    serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
-                if item.id != reference.item_id || item.deleted_date.is_some() {
-                    return Err(Error::ItemNotFound(reference.item_id.clone()));
+            }
+            let value = items
+                .get(id)
+                .filter(|item| item.deleted_date.is_none())
+                .ok_or_else(|| Error::ItemNotFound(id.clone()))
+                .and_then(|item| item.field(&reference.field));
+            match value {
+                Ok(value) => {
+                    fields.insert(reference.clone(), value);
                 }
-                items.insert(reference.item_id.clone(), item);
+                Err(error) => unavailable.push((reference.clone(), error)),
             }
-            let item = &items[&reference.item_id];
-            if item.deleted_date.is_some() {
-                return Err(Error::ItemNotFound(reference.item_id.clone()));
-            }
-            fields.insert(reference.clone(), item.field(&reference.field)?);
         }
         let mut state = self.state.write().map_err(|_| Error::VaultLocked)?;
         if epoch != self.generation() {
@@ -1121,10 +1216,12 @@ impl BitwardenClient {
         let session = state.session.as_mut().ok_or(Error::VaultLocked)?;
         session.fields.retain(|r, _| references.contains(r));
         session.fields.extend(fields);
+        session.unavailable = unavailable.iter().map(|(r, _)| r.clone()).collect();
         if let Some(rows) = summaries {
             session.summaries = Some(rows);
         }
-        Ok(())
+        self.cache_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(unavailable)
     }
     /// Hook-safe: one try_lock and bounded memory work, no process, network or disk.
     pub fn prepared_references(&self) -> Vec<VaultReference> {
@@ -1156,6 +1253,8 @@ impl BitwardenClient {
         if let Ok(mut state) = self.state.write() {
             if let Some(session) = state.session.as_mut() {
                 session.fields.retain(|r, _| references.contains(r));
+                session.unavailable.retain(|r| references.contains(r));
+                self.cache_revision.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -1323,6 +1422,18 @@ mod tests {
         ));
     }
     #[test]
+    fn a_version_stamp_is_reused_only_for_the_same_file() {
+        let path = std::env::temp_dir().join(format!("challa-cli-stamp-{}", std::process::id()));
+        std::fs::write(&path, b"first").unwrap();
+        let stamp = CliStamp::new(&path, "2026.1.0".into()).unwrap();
+        assert!(stamp.matches(&path));
+        assert!(!stamp.matches(&path.with_extension("other")));
+        std::fs::write(&path, b"replaced").unwrap();
+        assert!(!stamp.matches(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!stamp.matches(&path));
+    }
+    #[test]
     fn copied_api_key_whitespace_is_removed_before_cli_invocation() {
         struct CheckInput;
         impl CliRunner for CheckInput {
@@ -1383,7 +1494,7 @@ mod tests {
             for (_, value) in env {
                 assert!(!args.contains(value));
             }
-            if args.first() == Some(&"get") {
+            if matches!(args.first(), Some(&"get" | &"list")) {
                 if let Some(gate) = &self.gate {
                     gate.wait();
                     gate.wait();
@@ -1416,6 +1527,7 @@ mod tests {
                 suspended_key: None,
             }),
             generation: AtomicU64::new(0),
+            cache_revision: AtomicU64::new(0),
         });
         (client, mock)
     }
@@ -1466,6 +1578,183 @@ mod tests {
         assert_eq!(client.info().cached_fields, 2);
         client.lock();
         assert!(client.list_items().is_err());
+    }
+
+    #[test]
+    fn unlocking_with_one_reference_also_provides_the_item_list() {
+        let (client, mock) = client(
+            vec![
+                (
+                    "unlock --passwordenv CHALLA_BW_PASSWORD",
+                    "test-session".into(),
+                ),
+                ("list items", format!("[{}]", fixture())),
+            ],
+            None,
+        );
+        client.unlock("test-password").unwrap();
+        assert!(client.prepare(&[reference()]).unwrap().is_empty());
+        assert_eq!(client.list_items().unwrap().len(), 1);
+        assert_eq!(mock.calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// Runs a script the way the CLI is run: a large result, a file still being written and an
+    /// interval that would keep Node alive for seconds.
+    #[test]
+    fn npm_cli_exits_after_output_without_losing_pending_work() {
+        let node = Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipped: Node.js is not installed");
+            return;
+        }
+        let saved = std::env::temp_dir().join(format!("challa-cli-exit-{}", std::process::id()));
+        let script = "\
+            const ticks = []; setInterval(() => ticks.push(1), 20);\
+            const hold = setInterval(() => {}, 1000); setTimeout(() => clearInterval(hold), 200);\
+            const until = setInterval(() => { if (ticks.length < 3) return; clearInterval(until);\
+              process.stdout.write('x'.repeat(8 * 1024 * 1024));\
+              setInterval(() => {}, 1000);\
+              require('fs').writeFile(process.argv[1], 'y'.repeat(1024 * 1024), () => {}); }, 20);";
+        let started = Instant::now();
+        let mut child = Command::new("node")
+            .args(["--import", &fast_cli(), "-e", script])
+            .arg(&saved)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = Vec::new();
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            stdout.read_to_end(&mut output).unwrap();
+            output.len()
+        });
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if started.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.is_some_and(|status| status.success()));
+        assert_eq!(reader.join().unwrap(), 8 * 1024 * 1024);
+        assert_eq!(std::fs::metadata(&saved).unwrap().len(), 1024 * 1024);
+        std::fs::remove_file(saved).unwrap();
+    }
+
+    /// The CLI's own requests must take the file lock one after another, never collide with each
+    /// other, and keep going after a failed one.
+    #[test]
+    fn npm_cli_queues_its_own_file_locks() {
+        let node = Command::new("node").arg("--version").output();
+        if !node.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipped: Node.js is not installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("challa-cli-lock-{}", std::process::id()));
+        let package = root.join("node_modules/proper-lockfile");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("index.js"),
+            "let held = false;
+            const later = () => new Promise((done) => setTimeout(done, 1));
+            exports.lock = async (file) => {
+              if (held) throw new Error('collision');
+              if (file === 'broken') throw new Error('broken');
+              held = true;
+              await later();
+              return async () => { await later(); held = false; };
+            };",
+        )
+        .unwrap();
+        let script = root.join("cli.js");
+        std::fs::write(
+            &script,
+            "const lockfile = require('proper-lockfile');
+            const order = [];
+            const use = (file) => lockfile.lock(file).then(
+              (release) => { order.push(file); release(); },
+              (error) => { order.push(error.message); });
+            Promise.all(['a', 'b', 'broken', 'c', 'd'].map(use))
+              .then(() => process.stdout.write(order.join(' ')));",
+        )
+        .unwrap();
+        let output = Command::new("node")
+            .args(["--import", &fast_cli()])
+            .arg(&script)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "a b broken c d");
+    }
+
+    #[test]
+    fn one_broken_reference_does_not_block_the_usable_ones() {
+        let id = |i: u32| format!("{i:08x}-0000-0000-0000-000000000000");
+        let item = |i: u32| {
+            let mut item: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
+            item["id"] = id(i).into();
+            item
+        };
+        let mut deleted = item(2);
+        deleted["deletedDate"] = "2026-01-01T00:00:00Z".into();
+        let mut protected = item(3);
+        protected["reprompt"] = 1.into();
+        let all = serde_json::to_string(&[item(1), deleted, protected]).unwrap();
+        let (client, _) = client(
+            vec![
+                (
+                    "unlock --passwordenv CHALLA_BW_PASSWORD",
+                    "test-session".into(),
+                ),
+                ("list items", all),
+            ],
+            None,
+        );
+        client.unlock("test-password").unwrap();
+        let reference = |item_id: String, field: Field| VaultReference { item_id, field };
+        let refs = [
+            reference(id(1), Field::Password),
+            reference(id(1), Field::Custom("removed".into())),
+            reference(id(2), Field::Password),
+            reference(id(3), Field::Password),
+            reference(id(4), Field::Password),
+            reference("--help".into(), Field::Password),
+        ];
+        let before = client.fields_revision();
+        let unavailable = client.prepare(&refs).unwrap();
+        assert_ne!(before, client.fields_revision());
+        assert_eq!(
+            unavailable.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+            refs[1..].iter().collect::<Vec<_>>()
+        );
+        assert!(matches!(unavailable[2].1, Error::RepromptRequired));
+        assert!(client.get_field(&id(1), &Field::Password).is_ok());
+        assert_eq!(client.info().cached_fields, 1);
+        assert_eq!(client.info().missing_fields, 5);
+        client.retain_references(&refs[..2]);
+        assert_eq!(client.info().missing_fields, 1);
+        client.lock();
+        assert_eq!(client.info().missing_fields, 0);
+    }
+
+    #[test]
+    fn a_missing_single_item_is_reported_but_other_cli_failures_still_fail() {
+        assert!(matches!(
+            classify_cli_failure(&["get"], b"", b"Not found."),
+            Error::ItemNotFound(_)
+        ));
+        assert!(matches!(
+            classify_cli_failure(&["get"], b"", b"Vault is locked."),
+            Error::CommandFailed
+        ));
+        assert!(matches!(
+            classify_cli_failure(&["sync"], b"", b"Not found."),
+            Error::CommandFailed
+        ));
     }
 
     #[test]
@@ -1598,7 +1887,7 @@ mod tests {
                     "unlock --passwordenv CHALLA_BW_PASSWORD",
                     "fixture-session".into(),
                 ),
-                ("get item 00000000-0000-4000-8000-000000000001", fixture()),
+                ("list items", format!("[{}]", fixture())),
             ],
             Some(gate.clone()),
         );
@@ -1622,7 +1911,7 @@ mod tests {
                     "unlock --passwordenv CHALLA_BW_PASSWORD",
                     "fixture-session".into(),
                 ),
-                ("get item 00000000-0000-4000-8000-000000000001", fixture()),
+                ("list items", format!("[{}]", fixture())),
             ],
             None,
         );

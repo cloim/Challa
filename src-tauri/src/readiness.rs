@@ -132,6 +132,7 @@ pub struct ReadinessPersistence {
     pub custom_bw_path: Option<String>,
     pub last_checked_at: Option<u64>,
     pub last_results: Vec<SavedItemResult>,
+    pub bw_cli: Option<challa_bitwarden::CliStamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -301,7 +302,7 @@ pub fn dependency_manifest() -> Vec<DependencySpec> {
                 .into(),
             required: false,
             owner: DependencyOwner::EndUser,
-            check_method: "신뢰된 경로의 공식 bw 실행 파일 검증(ACL)과 bw --version 확인(타임아웃 5초)"
+            check_method: "신뢰된 경로의 공식 bw 실행 파일 검증(ACL)과 bw --version 확인(타임아웃 15초)"
                 .into(),
             min_version: Some(BITWARDEN_CLI_MIN_VERSION.into()),
             prepare_method:
@@ -313,7 +314,7 @@ pub fn dependency_manifest() -> Vec<DependencySpec> {
             download_url: Some(BITWARDEN_CLI_DOWNLOAD_URL.into()),
             copy_command: Some("npm install -g @bitwarden/cli".into()),
             supports_path_picker: true,
-            timeout_ms: 5_000,
+            timeout_ms: 15_000,
         },
     ]
 }
@@ -338,6 +339,8 @@ pub struct RuntimeContext {
     pub tray_available: Option<bool>,
     pub shortcut_error: Option<String>,
     pub custom_bw_path: Option<PathBuf>,
+    /// Version of the CLI file seen by an earlier check. Shared with the probe thread.
+    pub bw_cli: Arc<Mutex<Option<challa_bitwarden::CliStamp>>>,
 }
 
 pub fn parse_version(raw: &str) -> Option<Vec<u64>> {
@@ -730,7 +733,12 @@ fn display_clean_path(path: &Path) -> String {
 
 fn check_bitwarden_cli(ctx: &RuntimeContext, timeout: Duration) -> ProbeOutcome {
     let install_consent = detect_available_bw_installer();
-    match challa_bitwarden::probe_cli(ctx.custom_bw_path.as_deref(), timeout) {
+    let mut stamp = ctx.bw_cli.lock().ok().and_then(|stamp| stamp.clone());
+    let probe = challa_bitwarden::probe_cli(ctx.custom_bw_path.as_deref(), timeout, &mut stamp);
+    if let Ok(mut known) = ctx.bw_cli.lock() {
+        *known = stamp;
+    }
+    match probe {
         CliProbeStatus::Found {
             path,
             version: Some(version),
@@ -1008,10 +1016,18 @@ pub fn run_runtime_checks(
     launch_setup_requested: bool,
 ) -> ReadinessReport {
     let specs = dependency_manifest();
+    let bw_cli = Arc::clone(&ctx.bw_cli);
+    if let Ok(mut known) = bw_cli.lock() {
+        known.clone_from(&persistence.bw_cli);
+    }
     let ctx = Arc::new(ctx);
-    run_checks_with(&specs, persistence, launch_setup_requested, move |spec| {
+    let mut report = run_checks_with(&specs, persistence, launch_setup_requested, move |spec| {
         evaluate_spec(spec, &ctx)
-    })
+    });
+    if let Ok(known) = bw_cli.lock() {
+        report.persistence.bw_cli.clone_from(&known);
+    }
+    report
 }
 
 fn capture_app_context(app: &tauri::AppHandle) -> RuntimeContext {
@@ -1044,6 +1060,7 @@ fn capture_app_context(app: &tauri::AppHandle) -> RuntimeContext {
         tray_available: Some(desktop_state.is_tray_available()),
         shortcut_error,
         custom_bw_path: readiness_state.custom_bw_path(),
+        bw_cli: Default::default(),
     }
 }
 
@@ -1362,14 +1379,8 @@ pub async fn install_bitwarden_cli(
 pub fn open_official_download(url: String) -> Result<(), String> {
     let allowed = validate_official_url(&url)?;
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        Command::new("cmd")
-            .args(["/c", "start", "", allowed])
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|_| "브라우저에서 다운로드 페이지를 열지 못했어요".to_owned())?;
-    }
+    desktop::open_external(allowed.as_ref())
+        .map_err(|_| "브라우저에서 다운로드 페이지를 열지 못했어요".to_owned())?;
     #[cfg(not(windows))]
     {
         let _ = allowed;
@@ -1388,12 +1399,8 @@ pub fn open_config_folder(state: State<'_, ReadinessState>) -> Result<(), String
             .unwrap_or(state.data_directory.as_path())
     };
     #[cfg(windows)]
-    {
-        Command::new("explorer.exe")
-            .arg(target)
-            .spawn()
-            .map_err(|_| "설정 폴더를 열지 못했어요".to_owned())?;
-    }
+    desktop::open_external(target.as_os_str())
+        .map_err(|_| "설정 폴더를 열지 못했어요".to_owned())?;
     #[cfg(not(windows))]
     {
         let _ = target;
@@ -1528,6 +1535,7 @@ pub fn maybe_run_cli_doctor(args: &[String]) -> Option<i32> {
         tray_available: None,
         shortcut_error: None,
         custom_bw_path: persistence.custom_bw_path.as_ref().map(PathBuf::from),
+        bw_cli: Default::default(),
     };
 
     let report = run_runtime_checks(ctx, &persistence, false);
@@ -1761,6 +1769,7 @@ mod tests {
                 detected_path: None,
                 reason: None,
             }],
+            bw_cli: None,
         };
         save_persistence(&path, &original).unwrap();
         let loaded = load_persistence(&path).unwrap();

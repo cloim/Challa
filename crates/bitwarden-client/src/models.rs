@@ -37,6 +37,7 @@ pub struct VaultInfo {
     pub status: VaultStatus,
     pub cli_available: bool,
     pub cached_fields: usize,
+    pub missing_fields: usize,
 }
 
 /// Debug and IPC never reveal field contents. The allocation is wiped on drop.

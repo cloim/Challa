@@ -166,9 +166,9 @@ fn validate(snippet: &Snippet, existing: &[Snippet]) -> Result<(), String> {
     }
     Ok(())
 }
-fn references(snippets: &[Snippet]) -> Vec<VaultReference> {
+fn references<'a>(snippets: impl IntoIterator<Item = &'a Snippet>) -> Vec<VaultReference> {
     snippets
-        .iter()
+        .into_iter()
         .filter(|s| s.enabled)
         .filter_map(|s| match &s.content {
             challa_core::SnippetContent::BitwardenRef { item_id, field } => Some(VaultReference {
@@ -178,6 +178,10 @@ fn references(snippets: &[Snippet]) -> Vec<VaultReference> {
             _ => None,
         })
         .collect()
+}
+fn library_references(matcher: &Mutex<SnippetMatcher>) -> Result<Vec<VaultReference>, String> {
+    let snapshot = matcher.lock().map_err(|e| e.to_string())?.clone();
+    Ok(references(snapshot.list_snippets()))
 }
 #[tauri::command]
 fn get_vault_status(state: State<'_, AppState>) -> VaultInfo {
@@ -228,16 +232,10 @@ async fn unlock_vault(state: State<'_, AppState>, password: String) -> Result<Va
     tauri::async_runtime::spawn_blocking(move || {
         let _change = changes.lock().map_err(|e| e.to_string())?;
         vault.unlock(&password).map_err(|e| e.to_string())?;
-        let refs = references(
-            &matcher
-                .lock()
-                .map_err(|e| e.to_string())?
-                .list_snippets()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        vault.prepare(&refs).map_err(|e| e.to_string())?;
+        // Fields that are gone from the vault are reported in VaultInfo. The others stay usable.
+        vault
+            .prepare(&library_references(&matcher)?)
+            .map_err(|e| e.to_string())?;
         Ok(vault.info())
     })
     .await
@@ -258,16 +256,10 @@ async fn sync_vault(state: State<'_, AppState>) -> Result<VaultInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _change = changes.lock().map_err(|e| e.to_string())?;
         vault.sync().map_err(|e| e.to_string())?;
-        let refs = references(
-            &matcher
-                .lock()
-                .map_err(|e| e.to_string())?
-                .list_snippets()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        vault.prepare(&refs).map_err(|e| e.to_string())?;
+        // Fields that are gone from the vault are reported in VaultInfo. The others stay usable.
+        vault
+            .prepare(&library_references(&matcher)?)
+            .map_err(|e| e.to_string())?;
         Ok(vault.info())
     })
     .await
@@ -297,7 +289,12 @@ async fn add_snippet(
         let snippets = library.snippets();
         let new_refs = references(&snippets);
         if new_refs.iter().any(|r| !old_refs.contains(r)) {
-            vault.prepare(&new_refs).map_err(|e| e.to_string())?;
+            let unavailable = vault.prepare(&new_refs).map_err(|e| e.to_string())?;
+            // Only the fields of this snippet decide whether it can be saved.
+            if let Some((_, error)) = unavailable.iter().find(|(r, _)| !old_refs.contains(r)) {
+                vault.retain_references(&old_refs);
+                return Err(error.to_string());
+            }
         }
         let replacement = SnippetMatcher::from_snippets(snippets);
         storage::save_value(&path, &library)?;
@@ -532,17 +529,10 @@ pub fn run() {
                                         let result = (|| -> Result<(), String> {
                                             let _change =
                                                 state.changes.lock().map_err(|e| e.to_string())?;
-                                            let rows: Vec<_> = state
-                                                .matcher
-                                                .lock()
-                                                .map_err(|e| e.to_string())?
-                                                .list_snippets()
-                                                .into_iter()
-                                                .cloned()
-                                                .collect();
                                             state
                                                 .bitwarden
-                                                .prepare(&references(&rows))
+                                                .prepare(&library_references(&state.matcher)?)
+                                                .map(|_| ())
                                                 .map_err(|e| e.to_string())
                                         })();
                                         if let Err(error) = result {

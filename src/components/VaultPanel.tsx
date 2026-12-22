@@ -6,7 +6,7 @@ import { SelectControl } from "./SelectControl";
 import { VaultItemPicker } from "./VaultItemPicker";
 import { VaultSnippetDialog } from "./VaultSnippetDialog";
 import { searchVaultItems, vaultItemLabel } from "../vaultSearch";
-import { desktop, fieldLabel, lockVault, loginVault, logoutVault, syncVault, unlockVault, vaultInfo, vaultItems, vaultLabels, type Snippet, type VaultField, type VaultInfo, type VaultItem, type VaultReference } from "../api";
+import { checkedVaultInfo, desktop, fieldLabel, lockVault, loginVault, logoutVault, syncVault, unlockVault, vaultInfo, vaultItems, vaultLabels, type Snippet, type VaultField, type VaultInfo, type VaultItem, type VaultReference } from "../api";
 import type { DependencyCheckResult } from "../readiness";
 
 export function VaultPanel({ snippets, onSaved, onStatusChange, onOpenReadiness, bitwardenDep }: { snippets: Snippet[]; onSaved: (count: number) => void; onStatusChange: () => void; onOpenReadiness?: (focusId?: string) => void; bitwardenDep?: DependencyCheckResult | null }) {
@@ -22,15 +22,15 @@ export function VaultPanel({ snippets, onSaved, onStatusChange, onOpenReadiness,
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [password, setPassword] = useState("");
-  const refresh = useCallback(async (inspect = false) => {
-    const current = await vaultInfo(inspect); setInfo(current);
+  const refresh = useCallback(async (first = false) => {
+    const current = await (first ? checkedVaultInfo() : vaultInfo()); setInfo(current);
     if (current.status === "Unlocked") setItems(await vaultItems());
     else { setItems([]); setSelected(null); }
   }, []);
   useEffect(() => { void refresh(true).catch(e => setError(String(e))).finally(() => setLoading(false)); }, [refresh]);
   useEffect(() => {
     if (!desktop) return;
-    const timer = setInterval(() => { void vaultInfo().then(async current => { if (current.status === "Unlocked" && info?.status !== "Unlocked") await refresh(); else setInfo(current); if (current.status !== "Unlocked") { setItems([]); setSelected(null); } }).catch(e => setError(String(e))); }, 2000);
+    const timer = setInterval(() => { if (document.hidden) return; void vaultInfo().then(async current => { if (current.status === "Unlocked" && info?.status !== "Unlocked") await refresh(); else setInfo(current); if (current.status !== "Unlocked") { setItems([]); setSelected(null); } }).catch(e => setError(String(e))); }, 2000);
     return () => clearInterval(timer);
   }, [info?.status, refresh]);
   const act = async (action: () => Promise<unknown>) => {
@@ -71,7 +71,7 @@ export function VaultPanel({ snippets, onSaved, onStatusChange, onOpenReadiness,
     {loading ? <div className="m-8 h-40 animate-pulse rounded-2xl border border-line bg-panel" aria-label="보관함 상태 확인 중" /> : info?.status === "Unlocked" ? <>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 px-7 py-5 max-[600px]:px-4"><label className="flex h-9 min-w-0 max-w-sm flex-1 items-center gap-2 rounded-lg border border-line bg-panel px-3"><Search size={14} className="shrink-0 text-muted" /><input className="min-w-0 flex-1 bg-transparent text-xs outline-none" aria-label="보관함 검색" placeholder="항목 이름, 사용자 이름 검색" value={query} onChange={e => setQuery(e.target.value)} /></label><span className="text-xs text-muted">{rows.length}개 항목</span></div>
       <DataGrid label="보관함 항목 목록" emptyMessage="검색 조건에 맞는 보관함 항목이 없어요" rows={rows} columns={columns} loading={busy} error="" selectedId={selected?.id} onSelect={item => setSelected(item)} />
-      <p className="shrink-0 border-t border-line px-7 py-3 text-[12px] leading-5 text-muted">항목을 누르면 필드별 단축어를 한 번에 등록해요 | 준비된 필드 {info.cached_fields}개 | PC 잠금과 해제에 맞춰 보관함을 잠그고 복원해요</p>
+      <p className="shrink-0 border-t border-line px-7 py-3 text-[12px] leading-5 text-muted">항목을 누르면 필드별 단축어를 한 번에 등록해요 | 준비된 필드 {info.cached_fields}개{info.missing_fields > 0 && <span className="text-amber-200"> | 준비하지 못한 필드 {info.missing_fields}개</span>} | PC 잠금과 해제에 맞춰 보관함을 잠그고 복원해요</p>
       {selected && <VaultSnippetDialog key={selected.id} item={selected} snippets={snippets} onClose={() => setSelected(null)} onSaved={onSaved} />}
     </> : <div className="flex min-h-0 flex-1 overflow-y-auto p-8 max-[600px]:p-4">
       <div className="m-auto w-full max-w-[440px] rounded-2xl border border-line bg-panel p-7 max-[400px]:p-5">

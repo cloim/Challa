@@ -3,7 +3,7 @@ export type Trigger = "Immediate" | "Space" | "Enter" | "Tab" | "Delimiter";
 export type VaultField = "Username" | "Password" | "Totp" | "Notes" | { Custom: string };
 export interface VaultReference { item_id: string; field: VaultField }
 export interface Snippet { id: string; name: string; keyword: string; content: { PlainText: string } | { BitwardenRef: VaultReference }; trigger_mode: Trigger; enabled: boolean; profile?: string; template?: boolean }
-export interface VaultInfo { status: "Unavailable" | "Unauthenticated" | "Locked" | "Unlocked"; cli_available: boolean; cached_fields: number }
+export interface VaultInfo { status: "Unavailable" | "Unauthenticated" | "Locked" | "Unlocked"; cli_available: boolean; cached_fields: number; missing_fields: number }
 export interface VaultItem { id: string; name: string; username: string | null; fields: VaultField[] }
 export const fieldLabel = (field: VaultField) => typeof field === "object" ? field.Custom : ({ Username: "사용자 이름", Password: "비밀번호", Totp: "일회용 코드 (TOTP)", Notes: "보안 메모" })[field];
 export const vaultLabels: Record<VaultInfo["status"], string> = { Unavailable: "CLI 설치 필요", Unauthenticated: "로그인 필요", Locked: "잠김", Unlocked: "잠금 해제됨" };
@@ -30,8 +30,17 @@ export async function deleteSnippet(id: string): Promise<void> {
 export async function pauseEngine(paused: boolean): Promise<void> { if (desktop) await invoke("set_engine_paused", { paused }); }
 export async function recoverEngine(): Promise<EngineStatus> { return invoke("recover_engine"); }
 export async function clearBuffer(): Promise<void> { if (desktop) await invoke("clear_buffer"); }
-const previewVault: VaultInfo = { status: "Unauthenticated", cli_available: false, cached_fields: 0 };
+const previewVault: VaultInfo = { status: "Unauthenticated", cli_available: false, cached_fields: 0, missing_fields: 0 };
 export async function vaultInfo(inspect = false): Promise<VaultInfo> { return desktop ? invoke(inspect ? "inspect_vault" : "get_vault_status") : previewVault; }
+// 상태 확인은 CLI를 새로 실행해 수 초가 걸린다. 시작 화면과 보관함 화면이 첫 확인을 함께 쓴다.
+// 이후 상태는 백엔드가 알고 있으므로 CLI 없이 읽는다. 실패나 CLI 없음은 다음에 다시 확인한다.
+let firstVaultCheck: Promise<VaultInfo> | null = null;
+export async function checkedVaultInfo(): Promise<VaultInfo> {
+  const check = firstVaultCheck ??= vaultInfo(true);
+  try { if ((await check).status === "Unavailable" && firstVaultCheck === check) firstVaultCheck = null; }
+  catch (error) { if (firstVaultCheck === check) firstVaultCheck = null; throw error; }
+  return vaultInfo();
+}
 export async function loginVault(server: string, clientId: string, clientSecret: string): Promise<VaultInfo> { return invoke("login_vault", { server, clientId, clientSecret }); }
 export async function unlockVault(password: string): Promise<VaultInfo> { return invoke("unlock_vault", { password }); }
 export async function lockVault(): Promise<void> { if (desktop) await invoke("lock_vault"); }
