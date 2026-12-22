@@ -206,10 +206,10 @@ mod windows_impl {
     use crate::privacy_guard::input_target;
     use crate::SnippetContent;
     use std::cell::RefCell;
-    use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+    use std::sync::mpsc::{sync_channel, SyncSender, TryRecvError};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::*;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId, SetEvent};
     use windows::Win32::UI::Accessibility::*;
     use windows::Win32::UI::Input::Ime::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -221,6 +221,51 @@ mod windows_impl {
     const REPLAY_FINISHED: u32 = WM_APP + 3;
     // Explicit marker is used only by debug-build native regression tests.
     const TEST_TAG: usize = 0x43485453;
+
+    /// Pending substitutions are checked at this rate. Nothing else needs a fast timer.
+    const PENDING_TIMER_MS: u32 = 50;
+    /// Idle housekeeping only wipes an expired key buffer; every key checks it as well.
+    const IDLE_TIMER_MS: u32 = 1000;
+
+    /// Auto-reset event that wakes the substitution worker, so it never polls while idle.
+    struct WakeEvent(HANDLE);
+    // SAFETY: Windows allows an event handle to be signalled and waited on from any thread.
+    unsafe impl Send for WakeEvent {}
+    // SAFETY: as above; the handle is immutable and closed only once, when the last owner drops.
+    unsafe impl Sync for WakeEvent {}
+    impl WakeEvent {
+        fn new() -> anyhow::Result<Self> {
+            // SAFETY: default security, auto reset, initially unsignalled and unnamed.
+            Ok(Self(unsafe { CreateEventW(None, false, false, None) }?))
+        }
+        fn set(&self) {
+            // SAFETY: the handle stays open for the lifetime of self.
+            let _ = unsafe { SetEvent(self.0) };
+        }
+        /// Returns on a signal, a window message or the timeout, whichever comes first.
+        /// Clipboard owners receive synchronous messages, so a plain wait would hang other apps.
+        fn wait_or_message(&self, timeout: Duration) {
+            let timeout = timeout.as_millis().min(60_000) as u32 + 1;
+            // SAFETY: the handle array is valid for the duration of the call.
+            let result = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    Some(&[self.0]),
+                    timeout,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
+            };
+            if result == WAIT_FAILED {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    impl Drop for WakeEvent {
+        fn drop(&mut self) {
+            // SAFETY: this is the only owner of the handle returned by CreateEventW.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
 
     #[derive(Default)]
     struct ReplayMarkers {
@@ -315,6 +360,8 @@ mod windows_impl {
         target: (usize, usize),
         pending: Option<Pending>,
         tasks: SyncSender<Task>,
+        wake: Arc<WakeEvent>,
+        pending_timer: usize,
         next_id: usize,
         replay: Vec<INPUT>,
         suppressed_up: [bool; 256],
@@ -677,6 +724,11 @@ mod windows_impl {
                 self.busy.store(false, Ordering::Release);
                 return false;
             }
+            self.wake.set();
+            if self.pending_timer == 0 {
+                // SAFETY: a thread timer on the hook thread, which owns this context and its message loop.
+                self.pending_timer = unsafe { SetTimer(None, 0, PENDING_TIMER_MS, None) };
+            }
             self.suppressed_up[index] = true;
             true // Final character/delimiter is withheld, so erase exactly length - 1.
         }
@@ -816,6 +868,14 @@ mod windows_impl {
             let mut msg = MSG::default();
             // Ensure PostThreadMessage can target us before publishing readiness.
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let wake = match WakeEvent::new() {
+                Ok(wake) => Arc::new(wake),
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let worker_wake = Arc::clone(&wake);
             let (tasks, receiver) = sync_channel::<Task>(1);
             let busy = Arc::new(AtomicBool::new(false));
             let spool_busy = Arc::clone(&busy);
@@ -869,22 +929,24 @@ mod windows_impl {
                 }
                 loop {
                     pump_clipboard_messages();
-                    let wait = clipboard
-                        .as_ref()
-                        .and_then(ClipboardSession::wait)
-                        .unwrap_or(Duration::from_millis(5))
-                        .min(Duration::from_millis(5));
-                    let task = match receiver.recv_timeout(wait) {
+                    let task = match receiver.try_recv() {
                         Ok(task) => task,
-                        Err(RecvTimeoutError::Timeout) => {
+                        Err(TryRecvError::Empty) => {
                             if let Some(session) = clipboard.as_mut() {
                                 if session.wait().is_some_and(|w| w.is_zero()) {
                                     session.restore();
                                 }
                             }
+                            // The event is set after every dispatch and on shutdown. The cap only
+                            // bounds a missed signal.
+                            let wait = clipboard
+                                .as_ref()
+                                .and_then(ClipboardSession::wait)
+                                .unwrap_or(Duration::from_secs(5));
+                            worker_wake.wait_or_message(wait);
                             continue;
                         }
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(TryRecvError::Disconnected) => break,
                     };
                     let keys_only = profiles.as_ref().is_some_and(|p| {
                         p.uses_key_input(&crate::interactive::application(task.target))
@@ -938,6 +1000,11 @@ mod windows_impl {
                         let _ = events.send(EngineEvent::StatusChanged);
                     }
                 }
+                // The last paste may still be read by its target. Give the original clipboard
+                // back before the process exits instead of leaving the snippet there.
+                if let Some(session) = clipboard.as_mut() {
+                    session.finish(Duration::from_secs(1));
+                }
             });
             let mut keyboard = [0u8; 256];
             for &vk in &MODIFIERS {
@@ -954,6 +1021,8 @@ mod windows_impl {
                     target: input_target(),
                     pending: None,
                     tasks,
+                    wake: Arc::clone(&wake),
+                    pending_timer: 0,
                     next_id: 0,
                     replay: Vec::new(),
                     suppressed_up: [false; 256],
@@ -968,6 +1037,7 @@ mod windows_impl {
             let Ok(keyboard_hook) = keyboard_hook else {
                 let _ = ready.send(Err(anyhow::anyhow!("Keyboard hook could not be installed")));
                 CONTEXT.with(|s| s.borrow_mut().take());
+                wake.set();
                 return;
             };
             let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
@@ -989,7 +1059,7 @@ mod windows_impl {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
-            let timer = SetTimer(None, 0, 50, None);
+            let timer = SetTimer(None, 0, IDLE_TIMER_MS, None);
             alive.store(true, Ordering::Release);
             let _ = ready.send(Ok(thread_id));
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -1036,6 +1106,10 @@ mod windows_impl {
                                     ctx.finish(true);
                                 }
                             }
+                            if ctx.pending.is_none() && ctx.pending_timer != 0 {
+                                let _ = KillTimer(None, ctx.pending_timer);
+                                ctx.pending_timer = 0;
+                            }
                             if let Ok(mut buffer) = ctx.hook.buffer.try_lock() {
                                 buffer.check_timeout_and_clear();
                             }
@@ -1059,7 +1133,13 @@ mod windows_impl {
                     ctx.finish(true);
                 }
             });
-            // SendInput and Win32 messages may still be unwinding after the hook stops.
+            wake.set();
+            // SendInput and Win32 messages may still be unwinding after the hook stops, and the
+            // worker may be about to restore the clipboard. Wait for it, but never indefinitely.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             if worker.is_finished() {
                 let _ = worker.join();
             }
@@ -1112,7 +1192,21 @@ mod tests {
         }
         handle.set_paused(true);
         assert!(handle.is_paused());
+        let stopping = std::time::Instant::now();
         handle.stop();
         assert!(!handle.is_active());
+        assert!(
+            stopping.elapsed() < std::time::Duration::from_millis(1000),
+            "an idle worker must wake for shutdown"
+        );
+        // SAFETY: IsWindow accepts any handle value.
+        let owner_exists = unsafe {
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
+            IsWindow(Some(HWND(owner as *mut _))).as_bool()
+        };
+        assert!(
+            !owner_exists,
+            "the worker must release its clipboard window"
+        );
     }
 }

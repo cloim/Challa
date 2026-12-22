@@ -2,6 +2,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Focus providers can lag behind the focus event, so a change is rechecked quickly a few times.
+/// Plain sleeps are deliberate: timed waits wake on the shared system tick, where a UIA call costs
+/// about four times as many context switches.
+const CHECK_INTERVAL: Duration = Duration::from_millis(25);
+const SETTLE_CHECKS: u32 = 4;
+/// Unchanged focus only needs a result younger than the 200ms freshness limit, so the provider is
+/// asked on every third interval. A new focus or generation is still noticed within one.
+const IDLE_INTERVALS: u32 = 3;
+
 /// Hook callers may only read a bounded cache, never call a UI provider.
 pub trait PrivacyChecker: Send + Sync {
     fn is_password_field_active(&self) -> bool;
@@ -108,15 +117,29 @@ impl WindowsPrivacyGuard {
                         CLSCTX_INPROC_SERVER,
                     );
                     if let Ok(automation) = automation {
+                        let mut settled = 0;
+                        let mut last = ((0, 0), u64::MAX);
                         while let Some(state) = weak.upgrade() {
                             let generation = state.generation.load(Ordering::Acquire);
                             let target = input_target();
+                            if last == (target, generation) {
+                                settled = SETTLE_CHECKS.min(settled + 1);
+                            } else {
+                                settled = 0;
+                                last = (target, generation);
+                            }
+                            // Without a focused window (locked or empty desktop) the last result
+                            // simply expires, which blocks input. There is nothing to ask UIA.
+                            if target == (0, 0) {
+                                drop(state);
+                                std::thread::sleep(CHECK_INTERVAL);
+                                continue;
+                            }
                             let password = automation
                                 .GetFocusedElement()
                                 .and_then(|element| element.CurrentIsPassword())
                                 .map(|value| value.as_bool());
-                            if target != (0, 0)
-                                && target == input_target()
+                            if target == input_target()
                                 && generation == state.generation.load(Ordering::Acquire)
                             {
                                 state.foreground.store(target.0, Ordering::Release);
@@ -134,8 +157,23 @@ impl WindowsPrivacyGuard {
                                     Ordering::Release,
                                 );
                             }
+                            if password.is_err() {
+                                settled = 0;
+                            }
+                            let intervals = if settled < SETTLE_CHECKS {
+                                1
+                            } else {
+                                IDLE_INTERVALS
+                            };
+                            for _ in 0..intervals {
+                                std::thread::sleep(CHECK_INTERVAL);
+                                if last
+                                    != (input_target(), state.generation.load(Ordering::Acquire))
+                                {
+                                    break;
+                                }
+                            }
                             drop(state);
-                            std::thread::sleep(Duration::from_millis(25));
                         }
                     }
                     CoUninitialize();

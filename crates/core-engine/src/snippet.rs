@@ -2,9 +2,10 @@ use challa_bitwarden::BitwardenField;
 use serde::{Deserialize, Serialize};
 
 /// Beeftext-compatible triggering condition for a snippet keyword.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TriggerMode {
     /// Expands immediately as soon as the keyword matches.
+    #[default]
     Immediate,
     /// Expands when keyword is followed by Space (' ').
     Space,
@@ -15,12 +16,6 @@ pub enum TriggerMode {
     /// Expands when keyword is followed by any standard delimiter
     /// (Space, Enter, Tab, comma, period, semicolon, etc.).
     Delimiter,
-}
-
-impl Default for TriggerMode {
-    fn default() -> Self {
-        Self::Immediate
-    }
 }
 
 /// The content payload of a snippet.

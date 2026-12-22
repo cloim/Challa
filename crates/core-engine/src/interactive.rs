@@ -72,6 +72,13 @@ pub fn restore(target: (usize, usize), pid: u32) -> anyhow::Result<()> {
     }
     anyhow::bail!("입력 위치가 바뀌었어요. 원하는 위치에서 다시 실행해 주세요")
 }
+/// Waits until no session still owes the user their original clipboard. Used before the process exits.
+pub fn wait_for_clipboard(limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while crate::injector::clipboard_restore_pending() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 pub fn insert(
     text: &str,
     expected: &str,

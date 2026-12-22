@@ -1,5 +1,13 @@
 use crate::snippet::{Snippet, TriggerMode};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// Result of a successful snippet keyword match.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +30,7 @@ struct TrieNode {
 pub struct SnippetMatcher {
     root: Arc<TrieNode>,
     snippets_by_id: Arc<HashMap<String, Arc<Snippet>>>,
+    revision: u64,
 }
 
 impl SnippetMatcher {
@@ -29,8 +38,9 @@ impl SnippetMatcher {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn revision(&self) -> usize {
-        Arc::as_ptr(&self.root) as usize
+    /// Unique per built library. An address could be reused after the old library is freed.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
     pub fn from_snippets(snippets: impl IntoIterator<Item = Snippet>) -> Self {
         let by_id: HashMap<_, _> = snippets
@@ -63,6 +73,7 @@ impl SnippetMatcher {
         Self {
             root: Arc::new(root),
             snippets_by_id: Arc::new(by_id),
+            revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
         }
     }
     pub fn add_snippet(&mut self, snippet: Snippet) {
@@ -134,7 +145,7 @@ impl SnippetMatcher {
                     };
                     if trigger && (snippet.profile == "common" || snippet.profile == profile) {
                         let length = offset + 1 + usize::from(skip);
-                        if best.as_ref().map_or(true, |(s, n)| {
+                        if best.as_ref().is_none_or(|(s, n)| {
                             length > *n
                                 || (length == *n
                                     && s.profile == "common"
@@ -201,6 +212,8 @@ mod tests {
         );
         assert!(matcher.find_match(":same").is_none());
         matcher.remove_snippet("1");
+        assert_ne!(old.revision(), matcher.revision());
+        assert_eq!(old.revision(), old.clone().revision());
         assert!(old.find_match(":common").is_some());
         assert!(matcher.find_match(":common").is_none());
         let legacy: Snippet = serde_json::from_str(r#"{"id":"old","name":"old","keyword":":old","content":{"PlainText":"문구"},"trigger_mode":"Space","enabled":true}"#).unwrap();

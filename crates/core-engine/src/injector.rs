@@ -38,6 +38,7 @@ pub(crate) use windows_impl::*;
 mod windows_impl {
     use super::*;
     use std::mem::size_of;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
     use windows::core::w;
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
@@ -126,6 +127,14 @@ mod windows_impl {
             );
         }
         Ok(())
+    }
+    /// Typed secrets must not stay in freed memory. A plain fill may be optimized away.
+    fn wipe(packet: &mut [INPUT]) {
+        for input in packet {
+            // SAFETY: input is a valid, exclusive reference to an INPUT, which has no destructor.
+            unsafe { std::ptr::write_volatile(input, INPUT::default()) };
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
     fn unicode_packet(packet: &mut Vec<INPUT>, text: &str, line_break_keys: bool) {
         let normalized = Zeroizing::new(text.replace("\r\n", "\r").replace('\n', "\r"));
@@ -222,17 +231,27 @@ mod windows_impl {
     // metafile or owner-drawn format cannot be preserved, the clipboard is left
     // untouched and the substitution falls back to key input.
     unsafe fn snapshot() -> Result<Vec<(u32, Zeroizing<Vec<u8>>)>> {
-        let mut formats = Vec::new();
+        // Reject by name first. Reading data can make the owner render a large image
+        // that would be thrown away once a later format turns out to be unsupported.
+        let mut available = Vec::new();
         let mut format = EnumClipboardFormats(0);
-        let mut total = 0;
         while format != 0 {
             if [2, 3, 9, 14, 0x80, 0x81, 0x82, 0x83].contains(&format) {
                 bail!("Non-memory clipboard format");
             }
+            if available.len() >= 128 {
+                bail!("Clipboard snapshot exceeds safe bounds");
+            }
+            available.push(format);
+            format = EnumClipboardFormats(format);
+        }
+        let mut formats = Vec::with_capacity(available.len());
+        let mut total = 0;
+        for format in available {
             let handle = GetClipboardData(format)?;
             let size = GlobalSize(HGLOBAL(handle.0));
             total += size;
-            if size == 0 || total > 16 * 1024 * 1024 || formats.len() >= 128 {
+            if size == 0 || total > 16 * 1024 * 1024 {
                 bail!("Clipboard snapshot exceeds safe bounds");
             }
             let ptr = GlobalLock(HGLOBAL(handle.0));
@@ -242,7 +261,6 @@ mod windows_impl {
             let bytes = Zeroizing::new(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
             let _ = GlobalUnlock(HGLOBAL(handle.0));
             formats.push((format, bytes));
-            format = EnumClipboardFormats(format);
         }
         Ok(formats)
     }
@@ -260,6 +278,14 @@ mod windows_impl {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Window of the session that still owes the user their original clipboard. The hook worker and
+    /// quick insertion use separate sessions; the second one must not back up the first one's snippet.
+    static RESTORE_OWNER: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn clipboard_restore_pending() -> bool {
+        RESTORE_OWNER.load(Ordering::Acquire) != 0
     }
 
     struct ClipboardBackup {
@@ -314,6 +340,10 @@ mod windows_impl {
                 bail!("Prior clipboard restoration pending");
             }
             let open = ClipboardOpen::open(self.owner)?;
+            // Checked while the clipboard is open, so two sessions cannot both pass.
+            if RESTORE_OWNER.load(Ordering::Acquire) != 0 {
+                bail!("Another clipboard restoration is pending");
+            }
             unsafe {
                 let formats = snapshot()?;
                 EmptyClipboard()?;
@@ -344,6 +374,7 @@ mod windows_impl {
                     return result;
                 }
                 let sequence = GetClipboardSequenceNumber();
+                RESTORE_OWNER.store(self.owner.0 as usize, Ordering::Release);
                 drop(open);
                 self.backup = Some(ClipboardBackup {
                     formats,
@@ -355,6 +386,17 @@ mod windows_impl {
             Ok(())
         }
         pub(crate) fn restore(&mut self) {
+            self.try_restore();
+            if self.backup.is_none() {
+                let _ = RESTORE_OWNER.compare_exchange(
+                    self.owner.0 as usize,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        fn try_restore(&mut self) {
             let Some(backup) = self.backup.as_mut() else {
                 return;
             };
@@ -401,6 +443,7 @@ mod windows_impl {
             }
             unsafe {
                 if EmptyClipboard().is_err() {
+                    backup.deadline = Instant::now() + Duration::from_millis(100);
                     return;
                 }
                 for (format, bytes) in &backup.formats {
@@ -423,6 +466,9 @@ mod windows_impl {
     }
     impl Drop for ClipboardSession {
         fn drop(&mut self) {
+            self.restore();
+            // A backup that still could not be restored is lost with this session.
+            self.backup = None;
             self.restore();
             unsafe {
                 let _ = DestroyWindow(self.owner);
@@ -765,7 +811,7 @@ mod windows_impl {
             };
             let mut packet = replacement_packet(text, erase, modifiers, delivery);
             let result = destination.submit(|| send_packet(&packet));
-            packet.fill(INPUT::default());
+            wipe(&mut packet);
             if let (Some(session), Err(_)) = (paste, &result) {
                 // Nothing was pasted. Put the original clipboard back immediately.
                 session.restore();
@@ -970,6 +1016,10 @@ mod windows_impl {
             };
             session.prepare("line one\nline two").unwrap();
             assert!(session.wait().is_some());
+            // An overlapping session falls back to key input and keeps the first backup intact.
+            let mut overlapping = ClipboardSession::new().unwrap();
+            assert!(overlapping.prepare("another").is_err());
+            drop(overlapping);
             let text = unsafe { clipboard_text(session.owner) }.unwrap();
             assert_eq!(String::from_utf16_lossy(&text), "line one\r\nline two");
             unsafe {
