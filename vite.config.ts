@@ -9,11 +9,15 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    watch: { ignored: ["**/target/**", "**/docs/**"] },
   },
-  envPrefix: ["VITE_", "TAURI_"],
+  // Without entries, Vite scans every HTML file below the root, including Rust build output.
+  optimizeDeps: { entries: ["index.html", "scripts/fixtures/*.html"] },
+  // Exposing every TAURI_ variable would allow the updater signing key into the bundle.
+  envPrefix: ["VITE_", "TAURI_ENV_"],
   build: {
     target: "esnext",
-    minify: !process.env.TAURI_DEBUG ? "esbuild" : false,
-    sourcemap: !!process.env.TAURI_DEBUG,
+    minify: !process.env.TAURI_ENV_DEBUG ? "esbuild" : false,
+    sourcemap: !!process.env.TAURI_ENV_DEBUG,
   },
 });
