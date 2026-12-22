@@ -48,6 +48,11 @@ try {
   assert.equal(await page.getByRole("dialog").count(), 0);
   assert.equal(await page.locator(".ag-row").count(), 3);
   results.push("create_modal_cancel");
+  await page.getByRole("status").getByRole("button", { name: "이어서 편집", exact: true }).click();
+  assert.equal(await createDialog.getByLabel("이름", { exact: true }).inputValue(), "취소할 스니펫");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "알림 닫기", exact: true }).click();
+  results.push("discarded_draft_can_be_reopened");
   await page.getByRole("gridcell").filter({ hasText: "회귀 테스트" }).click();
   await editDialog.waitFor();
   assert.equal(await editDialog.getByRole("button", { name: "저장", exact: true }).isDisabled(), true);

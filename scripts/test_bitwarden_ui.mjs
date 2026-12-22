@@ -19,7 +19,7 @@ try {
   window.isTauri = true;
   const item = { id: "00000000-0000-4000-8000-000000000001", name: "테스트 계정", username: "fixture@example.com", fields: ["Username", "Password", "Totp", "Notes", { Custom: "apiKey" }] };
   window.bwFixture = { status: "Unauthenticated", failLogin: true, failUnlock: true, failSync: false, snippets: [], calls: [] };
-  const info = () => ({ status: window.bwFixture.status, cli_available: true, cached_fields: window.bwFixture.status === "Unlocked" ? window.bwFixture.snippets.length : 0 });
+  const info = () => ({ status: window.bwFixture.status, cli_available: true, cached_fields: window.bwFixture.status === "Unlocked" ? window.bwFixture.snippets.length : 0, missing_fields: window.bwFixture.missing ?? 0 });
   let callback = 0;
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   window.__TAURI_INTERNALS__ = { transformCallback: () => ++callback, unregisterCallback() {}, invoke: async (command, args) => {
@@ -114,6 +114,10 @@ try {
   await page.getByText("검색 조건에 맞는 보관함 항목이 없어요", { exact: true }).waitFor();
   await page.getByLabel("보관함 검색", { exact: true }).fill("");
   passed.push("vault_search_empty_state");
+  await page.evaluate(() => { window.bwFixture.missing = 2; });
+  await page.getByRole("button", { name: "보관함 동기화", exact: true }).click();
+  await page.getByText("준비하지 못한 필드 2개", { exact: false }).waitFor();
+  passed.push("unavailable_fields_are_reported_without_failing_sync");
   await page.evaluate(() => { window.bwFixture.failSync = true; });
   await page.getByRole("button", { name: "보관함 동기화", exact: true }).click();
   await page.getByRole("alert").filter({ hasText: "테스트 동기화 실패" }).waitFor();
@@ -133,6 +137,14 @@ try {
   await page.getByRole("button", { name: "보관함 로그아웃", exact: true }).click();
   await page.getByLabel("Client ID", { exact: true }).waitFor();
   passed.push("logout_returns_to_login");
+  const launch = await context.newPage();
+  await launch.goto(`${url}/#/snippets`);
+  await launch.waitForFunction(() => window.bwFixture.calls.includes("inspect_vault"));
+  await launch.evaluate(() => { location.hash = "#/vault"; });
+  await launch.getByLabel("Client ID", { exact: true }).waitFor();
+  assert.equal(await launch.evaluate(() => window.bwFixture.calls.filter(c => c === "inspect_vault").length), 1);
+  await launch.close();
+  passed.push("launch_and_vault_screen_share_one_status_check");
   const preview = await browser.newPage();
   await preview.goto(`${url}/#/vault`);
   await preview.getByText("데스크톱에서 보관함을 연결하세요", { exact: true }).waitFor();

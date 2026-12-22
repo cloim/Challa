@@ -21,7 +21,7 @@ try {
   await page.addInitScript(() => {
   const fixture = window.recoveryFixture = {
     engine: { active: true, paused: false, vault: "Locked", error: null },
-    vault: { status: "Locked", cli_available: true, cached_fields: 0 },
+    vault: { status: "Locked", cli_available: true, cached_fields: 0, missing_fields: 0 },
     calls: [], recoveries: 0, finish: null, fail: null,
   };
   let id = 0;
@@ -68,7 +68,10 @@ try {
   assert.equal(await recover.isEnabled(), true);
   await recover.click();
   await page.evaluate(() => window.recoveryFixture.fail());
-  await page.getByRole("status").filter({ hasText: "복구 실패 시험" }).waitFor();
+  const failure = page.getByRole("status").filter({ hasText: "복구 실패 시험" });
+  await failure.waitFor();
+  await page.waitForTimeout(4000);
+  assert.equal(await failure.isVisible(), true, "a failure stays until it is dismissed");
   assert.equal(await recover.isEnabled(), true);
   await recover.click();
   await page.evaluate(() => window.recoveryFixture.finish());

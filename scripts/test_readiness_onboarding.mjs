@@ -126,7 +126,7 @@ function installMockScript(initialConfig) {
             return { start_with_windows: false, close_to_tray: true, startup_supported: false, tray_available: true, error: null };
           case "get_vault_status":
           case "inspect_vault":
-            return { status: "Unauthenticated", cli_available: false, cached_fields: 0 };
+            return { status: "Unauthenticated", cli_available: false, cached_fields: 0, missing_fields: 0 };
           case "show_main_window":
             return;
           case "set_onboarding_active":
@@ -313,7 +313,7 @@ function baseItems() {
       purpose: "Bitwarden 보관함의 비밀번호, 아이디와 TOTP를 단축어로 안전하게 연결해요",
       required: false,
       owner: "end_user",
-      check_method: "신뢰된 경로의 공식 bw 실행 파일 검증(ACL)과 bw --version 확인(타임아웃 5초)",
+      check_method: "신뢰된 경로의 공식 bw 실행 파일 검증(ACL)과 bw --version 확인(타임아웃 15초)",
       min_version: "2024.1.0",
       prepare_method: "공식 Bitwarden CLI를 설치하거나 신뢰된 경로를 지정하세요",
       disabled_feature: "Bitwarden 보관함 연동 및 비밀번호 자동 입력",

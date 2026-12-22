@@ -35,7 +35,7 @@ try {
           case "get_productivity_state":
             return { settings: { active_profile: "work", rules: [], key_input_apps: [] }, effective_profile: "work", application: "", readiness: {} };
           case "get_desktop_settings": return { close_to_tray: true, tray_available: true };
-          case "get_vault_status": return { status: "Unauthenticated", cli_available: false, cached_fields: 0 };
+          case "get_vault_status": return { status: "Unauthenticated", cli_available: false, cached_fields: 0, missing_fields: 0 };
           case "check_startup_readiness":
             return { items: [], required_ready: true, overall_ready: true, needs_onboarding: false, persistence: { completed: true, skipped_optional: [] } };
           case "google_drive_status": break;
@@ -47,9 +47,11 @@ try {
           case "google_drive_import": publish({ configured: true, client_id_hint: "••••import" }); break;
           case "google_drive_login":
             publish({ activity: "connecting" });
-            await new Promise(resolve => setTimeout(resolve, 250));
-            publish({ activity: null, connected: true, last_sync_ms: 1700000000000 });
+            await new Promise(resolve => { window.finishLogin = resolve; });
+            if (window.loginCancelled) publish({ activity: null });
+            else publish({ activity: null, connected: true, last_sync_ms: 1700000000000 });
             break;
+          case "google_drive_cancel_login": window.loginCancelled = true; window.finishLogin(); return;
           case "google_drive_sync":
             publish({ activity: "syncing", error: null });
             await new Promise(resolve => setTimeout(resolve, 250));
@@ -104,6 +106,14 @@ try {
   await drive.getByRole("status").filter({ hasText: "Google 로그인 대기 중" }).waitFor();
   assert.equal(await importButton.isDisabled(), true);
   assert.equal(await secret.isDisabled(), true);
+  await drive.getByRole("button", { name: "로그인 취소" }).click();
+  await drive.getByText("미연결", { exact: true }).waitFor();
+  assert.equal(await drive.getByRole("alert").count(), 0);
+  assert.equal(await drive.getByRole("button", { name: "로그인 취소" }).count(), 0);
+  await page.evaluate(() => { window.loginCancelled = false; });
+  await drive.getByRole("button", { name: "Google 로그인" }).click();
+  await drive.getByRole("button", { name: "로그인 취소" }).waitFor();
+  await page.evaluate(() => window.finishLogin());
   await drive.getByRole("status").filter({ hasText: "마지막 동기화" }).waitFor();
   await drive.getByRole("button", { name: "지금 동기화" }).click();
   await drive.getByRole("status").filter({ hasText: "동기화 중" }).waitFor();
